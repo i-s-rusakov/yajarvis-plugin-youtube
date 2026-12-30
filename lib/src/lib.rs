@@ -5,7 +5,8 @@ mod player_script;
 mod remote;
 mod uncensored;
 pub mod sponsorblock;
-pub use cast::{CastConfig, CastManager, CastState, CastStore, PairingFn};
+pub use cast::{CastConfig, CastManager, CastPhase, CastPlayer, CastPlayerState, CastSession, CastState, CastStore, GetVolumeFn, PairingFn, SetVolumeFn};
+use cast::{CastPhase as PlayerPhase, CastPlayerState as PlayerState};
 
 use account::{Account, COOKIES};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -344,7 +345,7 @@ pub struct Youtube {
 
 impl Youtube {
     pub fn new(host: Host) -> Self {
-        let cast = CastManager::new(host.data.clone());
+        let cast = CastManager::new_with_services(host.data.clone(), host.services.clone());
         let host = Arc::new(host);
         Self {
             remote: Arc::new(Remote::new(host.clone())),
@@ -421,6 +422,8 @@ impl Youtube {
     }
 
     pub fn watch(self: &Arc<Self>) {
+        self.cast
+            .set_player(Arc::new(cast::YoutubePlayer(Arc::downgrade(self))));
         let warm_weak = Arc::downgrade(self);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(10)).await;
@@ -491,6 +494,125 @@ impl Youtube {
 
     pub fn cast(&self) -> Arc<CastManager> {
         self.cast.clone()
+    }
+
+    pub(crate) fn cast_player_state(&self) -> PlayerState {
+        let state = self.state.lock().unwrap();
+        let phase = match state.phase {
+            Phase::Idle => PlayerPhase::Idle,
+            Phase::Loading => PlayerPhase::Loading,
+            Phase::Buffering => PlayerPhase::Buffering,
+            Phase::Playing => PlayerPhase::Playing,
+            Phase::Paused => PlayerPhase::Paused,
+        };
+        PlayerState {
+            phase,
+            track_id: state.track.id.clone(),
+            title: state.track.title.clone(),
+            author: state.track.author.clone(),
+            pos: state.pos,
+            dur: state.dur(),
+            queue_len: state.queue.len(),
+            played_len: state.played.len(),
+            index: if state.phase == Phase::Idle {
+                None
+            } else {
+                Some(state.played.len())
+            },
+        }
+    }
+
+    pub(crate) fn cast_play_layout(
+        tracks: &[Track],
+        index: usize,
+    ) -> Result<(VecDeque<Track>, Track, VecDeque<Track>), String> {
+        if tracks.is_empty() {
+            return Err("В списке нет доступных треков".into());
+        }
+        if index >= tracks.len() {
+            return Err("Трек не найден в списке".into());
+        }
+        let played: VecDeque<Track> = tracks[..index].iter().cloned().collect();
+        let mut rest: Vec<Track> = tracks[index..].to_vec();
+        rest.truncate(100);
+        let first = rest.remove(0);
+        Ok((played, first, rest.into()))
+    }
+
+    pub(crate) async fn cast_play(
+        self: &Arc<Self>,
+        tracks: Vec<Track>,
+        index: usize,
+        offset_secs: f64,
+    ) -> Result<(), String> {
+        let lock = self.request.lock().await;
+        let (played, first, queue) = Self::cast_play_layout(&tracks, index)?;
+        self.state.lock().unwrap().remember_previous();
+        let (_, generation) = self.halt(false).await;
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.generation == generation {
+                state.personal = false;
+                state.related.clear();
+                state.playlist = true;
+                state.shorts = None;
+                state.played = played;
+                state.queue = queue;
+            }
+        }
+        let finished = self.launch(
+            generation,
+            vec![first],
+            offset_secs.max(0.0),
+            None,
+            false,
+            false,
+            false,
+        );
+        drop(lock);
+        finished.await.map_err(|_| "Воспроизведение отменено".to_string())??;
+        Ok(())
+    }
+
+    pub(crate) fn cast_update_queue(&self, tracks: Vec<Track>) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        let current = state.track.id.clone();
+        if let Some(index) = tracks.iter().position(|track| track.id == current) {
+            state.played = tracks[..index].iter().cloned().collect();
+            state.queue = tracks[index + 1..].iter().cloned().collect();
+            self.wake.notify_one();
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn cast_pause(&self) -> Result<(), String> {
+        self.halt(true).await;
+        Ok(())
+    }
+
+    pub(crate) async fn cast_resume(self: &Arc<Self>) -> Result<(), String> {
+        self.change_position("resume", &json!({"abs": false, "delta": 0.0}))
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn cast_stop_playback(&self) -> Result<(), String> {
+        self.halt(false).await;
+        Ok(())
+    }
+
+    pub(crate) async fn cast_next(self: &Arc<Self>) -> Result<(), String> {
+        self.launch_query("next", &Value::Null).await.map(|_| ())
+    }
+
+    pub(crate) async fn cast_prev(self: &Arc<Self>) -> Result<(), String> {
+        self.launch_query("prev", &Value::Null).await.map(|_| ())
+    }
+
+    pub(crate) async fn cast_seek(self: &Arc<Self>, secs: f64) -> Result<(), String> {
+        self.change_position("seek", &json!({"abs": true, "delta": secs}))
+            .await
+            .map(|_| ())
     }
 
     pub async fn stop(&self) {
@@ -1772,6 +1894,23 @@ impl Youtube {
     }
 
     async fn command(self: &Arc<Self>, op: &str, args: &Value) -> Result<Value, String> {
+        if matches!(
+            op,
+            "play"
+                | "play_id"
+                | "queue_play"
+                | "next"
+                | "prev"
+                | "resume_saved"
+                | "play_liked"
+                | "play_playlist"
+                | "stop"
+                | "pause"
+                | "resume"
+                | "seek"
+        ) {
+            self.cast.on_local_command();
+        }
         match op {
             "state" => Ok(Value::Null),
             "snapshot" => {

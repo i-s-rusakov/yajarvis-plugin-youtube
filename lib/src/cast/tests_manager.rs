@@ -7,6 +7,34 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
 
+
+struct LoungeEnvGuard(Option<String>);
+
+impl LoungeEnvGuard {
+    fn dead() -> Self {
+        let key = "JARVIS_YOUTUBE_CAST_LOUNGE_BASE";
+        let previous = std::env::var(key).ok();
+        unsafe {
+            std::env::set_var(key, "http://127.0.0.1:1");
+        }
+        Self(previous)
+    }
+}
+
+impl Drop for LoungeEnvGuard {
+    fn drop(&mut self) {
+        let key = "JARVIS_YOUTUBE_CAST_LOUNGE_BASE";
+        match &self.0 {
+            Some(value) => unsafe {
+                std::env::set_var(key, value);
+            },
+            None => unsafe {
+                std::env::remove_var(key);
+            },
+        }
+    }
+}
+
 async fn wait_for<F: Fn() -> bool>(check: F) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
     loop {
@@ -96,6 +124,7 @@ async fn youtube_default_configure_keeps_cast_off_without_files_or_sockets() {
 
 #[tokio::test]
 async fn busy_dial_port_records_error_and_keeps_running() {
+    let _lounge = LoungeEnvGuard::dead();
     let dir = temp_dir("busy");
     let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = blocker.local_addr().unwrap().port();
@@ -129,6 +158,7 @@ async fn busy_dial_port_records_error_and_keeps_running() {
 
 #[tokio::test]
 async fn enabled_lifecycle_start_name_change_disable_rebind_and_stop() {
+    let _lounge = LoungeEnvGuard::dead();
     let dir = temp_dir("lifecycle");
     let manager = CastManager::new(dir.clone());
     let cfg = CastConfig {
@@ -221,6 +251,7 @@ async fn enabled_lifecycle_start_name_change_disable_rebind_and_stop() {
 
 #[tokio::test]
 async fn port_change_restarts_dial_listener() {
+    let _lounge = LoungeEnvGuard::dead();
     let dir = temp_dir("port-change");
     let p1 = free_port();
     let mut p2 = free_port();
@@ -283,6 +314,7 @@ async fn port_change_restarts_dial_listener() {
 
 #[tokio::test]
 async fn youtube_cast_configure_panel_action_and_stop() {
+    let _lounge = LoungeEnvGuard::dead();
     let data = temp_dir("yt-cast");
     std::fs::create_dir_all(&data).unwrap();
     let yt = Arc::new(Youtube::new(Host::new(

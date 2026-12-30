@@ -3,6 +3,8 @@
 
 mod config;
 mod dial;
+mod lounge;
+mod session;
 mod ssdp;
 
 #[cfg(test)]
@@ -10,17 +12,38 @@ mod tests_config;
 #[cfg(test)]
 mod tests_dial;
 #[cfg(test)]
+mod tests_lounge;
+#[cfg(test)]
 mod tests_manager;
 #[cfg(test)]
+mod tests_session;
+#[cfg(test)]
 mod tests_ssdp;
+#[cfg(test)]
+mod tests_youtube;
 
 pub use config::{CastConfig, CastState, CastStore};
 pub use dial::{DialContext, DialServer, PairingFn};
+pub use session::{
+    CastPhase, CastPlayer, CastPlayerState, CastSession, GetVolumeFn, SetVolumeFn,
+};
+pub(crate) use session::YoutubePlayer;
 
 use config::{sanitize_text, valid_name};
-use serde_json::Value;
-use std::{path::PathBuf, sync::{Arc, Mutex}, time::Duration};
-use tokio::{sync::watch, task::JoinHandle};
+use jarvis_home_common::Callback;
+use lounge::{
+    CastMessage, CastOut, LoungeClient, LoungeSessionState, OnMessage, SendError,
+};
+use serde_json::{Value, json};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinHandle,
+};
 
 pub fn xml_escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
@@ -65,10 +88,36 @@ pub(crate) async fn wait_stop(stop: &mut watch::Receiver<bool>) -> bool {
     }
 }
 
+#[derive(Clone)]
+struct ActiveLounge {
+    client: LoungeClient,
+    state: Arc<Mutex<LoungeSessionState>>,
+    cancel: watch::Sender<bool>,
+}
+
+async fn lounge_http(services: Option<&Callback>) -> reqwest::Client {
+    if let Some(callback) = services
+        && let Ok(network) = callback("network".into(), json!({})).await
+        && let Ok(client) = jarvis_home_common::http_client(&network)
+    {
+        return client;
+    }
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
 struct Running {
     stop: watch::Sender<bool>,
     dial: JoinHandle<()>,
     ssdp: JoinHandle<()>,
+    session: JoinHandle<()>,
+    sender: JoinHandle<()>,
+    report: JoinHandle<()>,
 }
 
 /// Жизненный цикл cast-серверов, cast.json и общий статус для панели/DIAL.
@@ -78,25 +127,44 @@ pub struct CastManager {
     state: Arc<CastState>,
     store: Arc<Mutex<CastStore>>,
     pairing: Arc<Mutex<Option<PairingFn>>>,
+    session: Arc<CastSession>,
+    services: Option<Callback>,
     running: Mutex<Option<Running>>,
 }
 
 impl CastManager {
     /// Ничего не читает с диска и не запускает: безопасно для Youtube::new.
     pub fn new(data_dir: PathBuf) -> Arc<Self> {
+        Self::build(data_dir, None)
+    }
+
+    /// Вариант с host services (для HTTP-клиента Lounge через маршрут ядра).
+    pub fn new_with_services(data_dir: PathBuf, services: Callback) -> Arc<Self> {
+        Self::build(data_dir, Some(services))
+    }
+
+    fn build(data_dir: PathBuf, services: Option<Callback>) -> Arc<Self> {
         let config = CastConfig::default();
         let state = Arc::new(CastState::new(&config));
+        let session = CastSession::new(
+            Arc::new(session::NullPlayer),
+            state.clone(),
+            config.grace_sec,
+        );
         Arc::new(Self {
             data_dir,
             config: Mutex::new(config),
             state,
             store: Arc::new(Mutex::new(CastStore::default())),
             pairing: Arc::new(Mutex::new(None)),
+            session,
+            services,
             running: Mutex::new(None),
         })
     }
 
     pub fn configure(self: &Arc<Self>, cfg: CastConfig) {
+        self.session.set_grace_sec(cfg.grace_sec);
         let (prev, running) = {
             let mut current = self.config.lock().unwrap();
             let prev = std::mem::replace(&mut *current, cfg.clone());
@@ -137,6 +205,9 @@ impl CastManager {
         if let Some(running) = self.take_running(true) {
             running.dial.abort();
             running.ssdp.abort();
+            running.session.abort();
+            running.sender.abort();
+            running.report.abort();
         }
     }
 
@@ -148,14 +219,23 @@ impl CastManager {
             let wait = async {
                 let _ = (&mut running.dial).await;
                 let _ = (&mut running.ssdp).await;
+                let _ = (&mut running.session).await;
+                let _ = (&mut running.sender).await;
+                let _ = (&mut running.report).await;
             };
             tokio::time::timeout(Duration::from_secs(2), wait).await
         };
         if finished.is_err() {
             running.dial.abort();
             running.ssdp.abort();
+            running.session.abort();
+            running.sender.abort();
+            running.report.abort();
             let _ = running.dial.await;
             let _ = running.ssdp.await;
+            let _ = running.session.await;
+            let _ = running.sender.await;
+            let _ = running.report.await;
         }
     }
 
@@ -204,6 +284,37 @@ impl CastManager {
         *self.pairing.lock().unwrap() = Some(callback);
     }
 
+    pub fn session(&self) -> Arc<CastSession> {
+        self.session.clone()
+    }
+
+    pub fn set_player(&self, player: Arc<dyn CastPlayer>) {
+        self.session.set_player(player);
+    }
+
+    /// Порт громкости для C-0/Task 5 (по умолчанию — недоступен).
+    pub fn set_volume_port(&self, get: GetVolumeFn, set: SetVolumeFn) {
+        self.session.set_volume_port(get, set);
+    }
+
+    /// Толкнуть onVolumeChanged отправителям (для volume.changed в Task 5).
+    pub fn notify_volume(&self, percent: u8, muted: bool) {
+        self.session.notify_volume(percent, muted);
+    }
+
+    /// Локальное управление вне cast (голос/панель/обычный YouTube).
+    pub fn on_local_command(&self) {
+        self.session.on_local_command();
+    }
+
+    pub async fn pause_for_preempt(&self) {
+        self.session.pause_for_preempt().await;
+    }
+
+    pub async fn stop_for_preempt(&self) {
+        self.session.stop_for_preempt().await;
+    }
+
     fn take_running(&self, clear_error: bool) -> Option<Running> {
         let running = self.running.lock().unwrap().take();
         if let Some(running) = &running {
@@ -212,6 +323,11 @@ impl CastManager {
         self.state.begin_epoch();
         if clear_error {
             self.state.set_error("");
+        }
+        if running.is_some() {
+            self.session.reset_after_stop();
+            self.state.set_senders(0);
+            self.state.set_session("stopped");
         }
         running
     }
@@ -238,8 +354,163 @@ impl CastManager {
         self.state.set_name(&name);
         self.state.set_port(cfg.port);
         self.state.set_error("");
+        self.session.set_grace_sec(cfg.grace_sec);
+        self.session.reset_for_start();
+        self.state.set_session("connecting");
         let epoch = self.state.begin_epoch();
         let (stop_tx, stop_rx) = watch::channel(false);
+
+        let pairing_store = self.store.clone();
+        let pairing_services = self.services.clone();
+        let pairing: PairingFn = Arc::new(move |code: String| {
+            let store = pairing_store.clone();
+            let services = pairing_services.clone();
+            Box::pin(async move {
+                let (screen_id, secret, name, device_id) = {
+                    let store = store.lock().unwrap();
+                    (
+                        store.screen_id.clone().unwrap_or_default(),
+                        store.screen_id_secret.clone().unwrap_or_default(),
+                        store.name.clone(),
+                        store.device_id.clone(),
+                    )
+                };
+                if screen_id.is_empty() || secret.is_empty() {
+                    return Err("lounge session not ready".into());
+                }
+                let http = lounge_http(services.as_ref()).await;
+                let client = LoungeClient::new(http);
+                client
+                    .register_pairing_code(&screen_id, &secret, &name, &device_id, &code)
+                    .await
+            })
+        });
+        self.set_pairing(pairing);
+
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<CastOut>>();
+        self.session.set_outbox(Arc::new(move |msgs| {
+            let _ = out_tx.send(msgs);
+        }));
+        let active: Arc<Mutex<Option<ActiveLounge>>> = Arc::new(Mutex::new(None));
+
+        let sender_active = active.clone();
+        let mut sender_stop = stop_rx.clone();
+        let sender = handle.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = wait_stop(&mut sender_stop) => break,
+                    batch = out_rx.recv() => {
+                        let Some(msgs) = batch else { break; };
+                        let link = sender_active.lock().unwrap().clone();
+                        let Some(link) = link else { continue; };
+                        match link.client.send(&link.state, &msgs).await {
+                            Ok(()) => {}
+                            Err(SendError::Reconnect(reason)) => {
+                                log::warn!(
+                                    "YouTube cast: lounge reconnect: {}",
+                                    sanitize_text(&reason, 120)
+                                );
+                                let _ = link.cancel.send(true);
+                            }
+                            Err(SendError::Failed(reason)) => {
+                                log::debug!(
+                                    "YouTube cast: lounge send: {}",
+                                    sanitize_text(&reason, 120)
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let session_arc = self.session.clone();
+        let session_state = self.state.clone();
+        let session_store = self.store.clone();
+        let session_data = self.data_dir.clone();
+        let session_services = self.services.clone();
+        let session_active = active.clone();
+        let mut session_stop = stop_rx.clone();
+        let session_task = handle.spawn(async move {
+            let http = lounge_http(session_services.as_ref()).await;
+            let client = LoungeClient::new(http);
+            let mut backoff = Duration::from_secs(5);
+            loop {
+                if is_stopped(&session_stop) {
+                    break;
+                }
+                let started = Instant::now();
+                let lounge_state = Arc::new(Mutex::new(LoungeSessionState::default()));
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                *session_active.lock().unwrap() = Some(ActiveLounge {
+                    client: client.clone(),
+                    state: lounge_state.clone(),
+                    cancel: cancel_tx,
+                });
+                let on_message: OnMessage = {
+                    let session = session_arc.clone();
+                    Arc::new(move |msg: CastMessage| {
+                        let session = session.clone();
+                        Box::pin(async move {
+                            session.handle(msg).await;
+                        })
+                    })
+                };
+                let on_ready = {
+                    let session = session_arc.clone();
+                    let state = session_state.clone();
+                    move || {
+                        session.set_ready(true);
+                        state.set_session("connected");
+                    }
+                };
+                let result = client
+                    .run_lounge_session(
+                        lounge_state,
+                        session_store.clone(),
+                        session_data.clone(),
+                        on_message,
+                        on_ready,
+                        session_stop.clone(),
+                        cancel_rx,
+                    )
+                    .await;
+                session_arc.on_session_end();
+                *session_active.lock().unwrap() = None;
+                if is_stopped(&session_stop) {
+                    break;
+                }
+                let error = result
+                    .err()
+                    .unwrap_or_else(|| "lounge session ended".to_string());
+                session_state.set_session("reconnecting");
+                if started.elapsed() > Duration::from_secs(120) {
+                    backoff = Duration::from_secs(5);
+                }
+                log::warn!(
+                    "YouTube cast: lounge session ended: {}; retry in {}s",
+                    sanitize_text(&error, 120),
+                    backoff.as_secs()
+                );
+                tokio::select! {
+                    _ = wait_stop(&mut session_stop) => break,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(300));
+            }
+            session_arc.on_session_end();
+            *session_active.lock().unwrap() = None;
+            session_state.set_senders(0);
+            session_state.set_session("stopped");
+        });
+
+        let report_session = self.session.clone();
+        let report_stop = stop_rx.clone();
+        let report_task = handle.spawn(async move {
+            report_session
+                .report_loop(Duration::from_secs(1), report_stop)
+                .await;
+        });
 
         let ctx = DialContext {
             state: self.state.clone(),
@@ -299,6 +570,9 @@ impl CastManager {
             stop: stop_tx,
             dial: dial_task,
             ssdp: ssdp_task,
+            session: session_task,
+            sender,
+            report: report_task,
         });
     }
 }
