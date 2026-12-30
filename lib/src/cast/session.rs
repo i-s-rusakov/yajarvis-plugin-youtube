@@ -1,5 +1,5 @@
 //! CastSession: маппинг сообщений Lounge на существующий плеер `Youtube`,
-//! grace-пауза, отчёт о состоянии, порт громкости и хуки для Task 5.
+//! grace-пауза, отчёт о состоянии, порт громкости и хуки системных событий.
 
 use super::config::{sanitize_text, CastState};
 use super::lounge::{
@@ -15,7 +15,10 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::{sync::watch, task::AbortHandle};
+use tokio::{
+    sync::{mpsc, watch},
+    task::AbortHandle,
+};
 
 const CPN: &str = "jarcast";
 const VOLUME_PUSH_THROTTLE: Duration = Duration::from_millis(300);
@@ -59,11 +62,12 @@ impl Default for CastPlayerState {
 }
 
 pub type PlayerFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'static>>;
+pub type TracksFuture = Pin<Box<dyn Future<Output = Vec<Track>> + Send + 'static>>;
 pub type GetVolumeFn = Arc<
     dyn Fn() -> Pin<Box<dyn Future<Output = Result<(u8, bool), String>> + Send>> + Send + Sync,
 >;
 pub type SetVolumeFn = Arc<
-    dyn Fn(u8) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync,
+    dyn Fn(u8) -> Pin<Box<dyn Future<Output = Result<(u8, bool), String>> + Send>> + Send + Sync,
 >;
 pub(crate) type OutboxFn = Arc<dyn Fn(Vec<CastOut>) + Send + Sync>;
 
@@ -78,6 +82,9 @@ pub trait CastPlayer: Send + Sync {
     fn next(&self) -> PlayerFuture;
     fn prev(&self) -> PlayerFuture;
     fn seek(&self, secs: f64) -> PlayerFuture;
+    fn enrich_tracks(&self, tracks: Vec<Track>) -> TracksFuture {
+        Box::pin(async move { tracks })
+    }
 }
 
 pub(crate) struct NullPlayer;
@@ -182,6 +189,13 @@ impl CastPlayer for YoutubePlayer {
         };
         Box::pin(async move { yt.cast_seek(secs).await })
     }
+
+    fn enrich_tracks(&self, tracks: Vec<Track>) -> TracksFuture {
+        let Some(yt) = self.0.upgrade() else {
+            return Box::pin(async move { tracks });
+        };
+        Box::pin(async move { yt.cast_enrich_tracks(tracks).await })
+    }
 }
 
 fn default_get_volume() -> GetVolumeFn {
@@ -192,7 +206,7 @@ fn default_set_volume() -> SetVolumeFn {
     Arc::new(|_percent| Box::pin(async { Err("volume unavailable".to_string()) }))
 }
 
-/// Код состояния для Lounge (как castStatus в cast.go).
+/// Код состояния для Lounge (как castStatus в ytm-alice).
 pub fn cast_status_code(state: &CastPlayerState) -> i32 {
     match state.phase {
         CastPhase::Playing => 1,
@@ -277,6 +291,15 @@ impl SessionInner {
     }
 }
 
+type PlayerOp = Box<dyn FnOnce(Arc<dyn CastPlayer>) -> PlayerFuture + Send>;
+
+struct QueuedOp {
+    generation: u64,
+    label: &'static str,
+    player: Arc<dyn CastPlayer>,
+    make: PlayerOp,
+}
+
 pub struct CastSession {
     player: Mutex<Arc<dyn CastPlayer>>,
     state: Arc<CastState>,
@@ -285,8 +308,13 @@ pub struct CastSession {
     outbox: Mutex<OutboxFn>,
     get_volume: Mutex<GetVolumeFn>,
     set_volume: Mutex<SetVolumeFn>,
+    volume_latest: Arc<Mutex<Option<u8>>>,
+    volume_busy: Arc<AtomicBool>,
     volume_push: Mutex<Option<Instant>>,
+    command_tx: Mutex<Option<mpsc::UnboundedSender<QueuedOp>>>,
+    command_gen: Arc<AtomicU64>,
     ready: AtomicBool,
+    preempted: AtomicBool,
 }
 
 impl CastSession {
@@ -303,8 +331,13 @@ impl CastSession {
             outbox: Mutex::new(Arc::new(|_msgs| {})),
             get_volume: Mutex::new(default_get_volume()),
             set_volume: Mutex::new(default_set_volume()),
+            volume_latest: Arc::new(Mutex::new(None)),
+            volume_busy: Arc::new(AtomicBool::new(false)),
             volume_push: Mutex::new(None),
+            command_tx: Mutex::new(None),
+            command_gen: Arc::new(AtomicU64::new(0)),
             ready: AtomicBool::new(false),
+            preempted: AtomicBool::new(false),
         })
     }
 
@@ -341,6 +374,11 @@ impl CastSession {
         self.ready.load(Ordering::Acquire) && self.senders() > 0
     }
 
+    /// Пауза/остановка была вызвана `source.preempt` (голос/звонок/другой источник).
+    pub fn preempted(&self) -> bool {
+        self.preempted.load(Ordering::Acquire)
+    }
+
     pub(crate) fn set_ready(&self, ready: bool) {
         self.ready.store(ready, Ordering::Release);
     }
@@ -356,7 +394,9 @@ impl CastSession {
 
     pub(crate) fn reset_for_start(&self) {
         self.cancel_grace();
+        self.command_gen.fetch_add(1, Ordering::AcqRel);
         self.ready.store(false, Ordering::Release);
+        self.preempted.store(false, Ordering::Release);
         {
             let mut inner = self.inner.lock().unwrap();
             inner.senders = 0;
@@ -386,6 +426,8 @@ impl CastSession {
 
     pub(crate) fn reset_after_stop(&self) {
         self.on_session_end();
+        self.command_gen.fetch_add(1, Ordering::AcqRel);
+        self.preempted.store(false, Ordering::Release);
         let mut inner = self.inner.lock().unwrap();
         inner.cast_driven = false;
         inner.list_id.clear();
@@ -471,27 +513,60 @@ impl CastSession {
     where
         F: FnOnce(Arc<dyn CastPlayer>) -> PlayerFuture + Send + 'static,
     {
-        let player = self.player();
-        tokio::spawn(async move {
-            if let Err(error) = make(player).await {
-                log::debug!(
-                    "YouTube cast: player {label}: {}",
-                    sanitize_text(&error, 80)
-                );
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            log::debug!("YouTube cast: player {label}: нет tokio runtime");
+            return;
+        };
+        let generation = self.command_gen.load(Ordering::Acquire);
+        let op = QueuedOp {
+            generation,
+            label,
+            player: self.player(),
+            make: Box::new(make),
+        };
+        let mut guard = self.command_tx.lock().unwrap();
+        if let Some(tx) = guard.as_ref().filter(|tx| !tx.is_closed()) {
+            let _ = tx.send(op);
+            return;
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel::<QueuedOp>();
+        let command_gen = self.command_gen.clone();
+        handle.spawn(async move {
+            while let Some(op) = rx.recv().await {
+                if op.generation != command_gen.load(Ordering::Acquire) {
+                    continue;
+                }
+                let QueuedOp {
+                    label,
+                    player,
+                    make,
+                    ..
+                } = op;
+                if let Err(error) = make(player).await {
+                    log::debug!(
+                        "YouTube cast: player {label}: {}",
+                        sanitize_text(&error, 80)
+                    );
+                }
             }
         });
+        let _ = tx.send(op);
+        *guard = Some(tx);
     }
 
     /// Локальное управление (голос/панель/обычный YouTube): отменяет grace и
     /// снимает признак cast-driven.
     pub fn on_local_command(&self) {
         self.cancel_grace();
+        self.preempted.store(false, Ordering::Release);
         self.inner.lock().unwrap().cast_driven = false;
     }
 
-    /// Пауза по source.preempt (Task 5).
+    /// Пауза по source.preempt: cast_driven не сбрасываем, чтобы
+    /// источник остался зарегистрирован как paused и возобновился после голоса/звонка.
     pub async fn pause_for_preempt(&self) {
-        self.on_local_command();
+        self.cancel_grace();
+        self.preempted.store(true, Ordering::Release);
         let player = self.player();
         if let Err(error) = player.pause().await {
             log::debug!(
@@ -501,7 +576,7 @@ impl CastSession {
         }
     }
 
-    /// Стоп по source.preempt (Task 5).
+    /// Стоп по source.preempt.
     pub async fn stop_for_preempt(&self) {
         self.on_local_command();
         {
@@ -531,6 +606,55 @@ impl CastSession {
             *last = Some(now);
         }
         self.send(volume_out(percent, muted));
+    }
+
+    /// Один worker latest-wins: быстрый слайдер коалесцируется в последнее
+    /// значение, `system.volume.set` идут упорядоченно (без задачи на сообщение).
+    fn request_set_volume(&self, percent: u8) {
+        *self.volume_latest.lock().unwrap() = Some(percent);
+        if self.volume_busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.volume_busy.store(false, Ordering::Release);
+            return;
+        };
+        let latest = self.volume_latest.clone();
+        let busy = self.volume_busy.clone();
+        let set = self.set_volume.lock().unwrap().clone();
+        let inner = self.inner.clone();
+        let outbox = self.outbox.lock().unwrap().clone();
+        handle.spawn(async move {
+            loop {
+                let next = latest.lock().unwrap().take();
+                match next {
+                    Some(percent) => {
+                        match set(percent).await {
+                            Ok((applied, muted)) => {
+                                if inner.lock().unwrap().senders > 0 {
+                                    outbox(vec![volume_out(applied, muted)]);
+                                }
+                            }
+                            Err(error) => {
+                                log::debug!(
+                                    "YouTube cast: setVolume failed: {}",
+                                    sanitize_text(&error, 80)
+                                );
+                            }
+                        }
+                    }
+                    None => {
+                        busy.store(false, Ordering::Release);
+                        if latest.lock().unwrap().is_some()
+                            && !busy.swap(true, Ordering::AcqRel)
+                        {
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+        });
     }
 
     async fn volume_message(&self) -> CastOut {
@@ -666,15 +790,7 @@ impl CastSession {
             "setVolume" => {
                 if let Some(volume) = payload_i64(payload, "volume") {
                     let percent = volume.clamp(0, 100) as u8;
-                    let set = self.set_volume.lock().unwrap().clone();
-                    tokio::spawn(async move {
-                        if let Err(error) = set(percent).await {
-                            log::debug!(
-                                "YouTube cast: setVolume failed: {}",
-                                sanitize_text(&error, 80)
-                            );
-                        }
-                    });
+                    self.request_set_volume(percent);
                 } else {
                     log::debug!("YouTube cast: invalid setVolume payload");
                 }
@@ -685,18 +801,22 @@ impl CastSession {
                 );
             }
             "setPlaylist" | "updatePlaylist" => {
+                self.preempted.store(false, Ordering::Release);
                 self.inner.lock().unwrap().cast_driven = true;
                 self.load_playlist(&msg.name, payload).await;
             }
             "play" => {
+                self.preempted.store(false, Ordering::Release);
                 self.inner.lock().unwrap().cast_driven = true;
                 self.spawn_op("resume", |player| player.resume());
             }
             "pause" => {
+                self.preempted.store(false, Ordering::Release);
                 self.inner.lock().unwrap().cast_driven = true;
                 self.spawn_op("pause", |player| player.pause());
             }
             "stopVideo" => {
+                self.preempted.store(false, Ordering::Release);
                 {
                     let mut inner = self.inner.lock().unwrap();
                     inner.list_id.clear();
@@ -705,10 +825,12 @@ impl CastSession {
                 self.spawn_op("stop", |player| player.stop());
             }
             "next" => {
+                self.preempted.store(false, Ordering::Release);
                 self.inner.lock().unwrap().cast_driven = true;
                 self.spawn_op("next", |player| player.next());
             }
             "previous" => {
+                self.preempted.store(false, Ordering::Release);
                 self.inner.lock().unwrap().cast_driven = true;
                 self.spawn_op("prev", |player| player.prev());
             }
@@ -728,6 +850,7 @@ impl CastSession {
                         inner.last_pos_ms = ms;
                         inner.last_pos_at = Instant::now();
                     }
+                    self.preempted.store(false, Ordering::Release);
                     self.send(ack);
                     self.spawn_op("seek", move |player| player.seek(new_time));
                 }
@@ -754,14 +877,15 @@ impl CastSession {
             }
             return;
         }
-        let tracks: Vec<Track> = ids
+        let raw: Vec<Track> = ids
             .into_iter()
             .map(|id| Track {
-                title: id.clone(),
                 id,
+                title: String::new(),
                 author: String::new(),
             })
             .collect();
+        let tracks = self.player().enrich_tracks(raw).await;
         {
             let mut inner = self.inner.lock().unwrap();
             inner.list_id = list_id;
@@ -809,7 +933,7 @@ impl CastSession {
             return;
         }
         let offset = payload_f64(payload, "currentTime")
-            .filter(|value| *value > 1.0)
+            .filter(|value| value.is_finite() && (1.0..=7200.0).contains(value))
             .unwrap_or(0.0);
         self.spawn_op("play", move |player| player.play(tracks, index, offset));
     }

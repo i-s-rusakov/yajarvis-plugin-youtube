@@ -8,23 +8,30 @@ use std::time::Duration;
 use tokio::net::TcpStream;
 
 
-struct LoungeEnvGuard(Option<String>);
+struct LoungeEnvGuard {
+    _lock: super::test_env::Lock,
+    previous: Option<String>,
+}
 
 impl LoungeEnvGuard {
     fn dead() -> Self {
+        let lock = super::test_env::lock();
         let key = "JARVIS_YOUTUBE_CAST_LOUNGE_BASE";
         let previous = std::env::var(key).ok();
         unsafe {
             std::env::set_var(key, "http://127.0.0.1:1");
         }
-        Self(previous)
+        Self {
+            _lock: lock,
+            previous,
+        }
     }
 }
 
 impl Drop for LoungeEnvGuard {
     fn drop(&mut self) {
         let key = "JARVIS_YOUTUBE_CAST_LOUNGE_BASE";
-        match &self.0 {
+        match &self.previous {
             Some(value) => unsafe {
                 std::env::set_var(key, value);
             },
@@ -136,6 +143,7 @@ async fn busy_dial_port_records_error_and_keeps_running() {
         grace_sec: 20,
     });
     wait_for(|| !manager.status()["error"].as_str().unwrap_or("").is_empty()).await;
+    wait_for(|| manager.status()["ssdp"] == true).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     let status = manager.status();
     assert_eq!(status["enabled"], true);
@@ -144,11 +152,21 @@ async fn busy_dial_port_records_error_and_keeps_running() {
     let error = status["error"].as_str().unwrap().to_string();
     assert!(!error.is_empty());
     assert!(
-        status["ssdp"] == true || error.contains("SSDP"),
-        "SSDP должен либо слушать, либо зафиксировать свою ошибку: {status}"
+        error.starts_with("DIAL:"),
+        "ошибка должна быть про DIAL: {status}"
+    );
+    assert_eq!(
+        status["ssdp"], true,
+        "SSDP слушает, но не отвечает без DIAL (gate по dial_for): {status}"
     );
     assert!(manager.panel_message().contains("Ошибка:"));
+    let started = std::time::Instant::now();
     manager.stop_and_wait().await;
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "shutdown дольше бюджета ядра: {:?}",
+        started.elapsed()
+    );
     let status = manager.status();
     assert_eq!(status["dial"], false);
     assert_eq!(status["ssdp"], false);

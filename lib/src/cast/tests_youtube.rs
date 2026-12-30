@@ -1,8 +1,8 @@
 use super::lounge::CastMessage;
 use super::{CastPhase, CastPlayer, YoutubePlayer};
 use crate::remote::{Stream, Track};
-use crate::{Phase, Youtube};
-use jarvis_home_common::Host;
+use crate::{Phase, Youtube, apply_meta};
+use jarvis_home_common::{Callback, Host};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -44,6 +44,244 @@ fn youtube() -> (Arc<Youtube>, PathBuf) {
         dir.clone(),
     );
     (Arc::new(Youtube::new(host)), dir)
+}
+
+fn youtube_with(tag: &str, services: Callback) -> (Arc<Youtube>, PathBuf) {
+    let dir = super::temp_dir(tag);
+    std::fs::create_dir_all(&dir).unwrap();
+    let host = Host::new(services, dir.clone());
+    (Arc::new(Youtube::new(host)), dir)
+}
+
+fn recording_services(
+    calls: Arc<std::sync::Mutex<Vec<String>>>,
+    handler: impl Fn(&str) -> Result<Value, String> + Send + Sync + 'static,
+) -> Callback {
+    Arc::new(move |method, _| {
+        let calls = calls.clone();
+        let result = handler(&method);
+        Box::pin(async move {
+            calls.lock().unwrap().push(method);
+            result
+        })
+    })
+}
+
+#[tokio::test]
+async fn cast_enrich_fills_known_track_without_network() {
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let services = recording_services(calls.clone(), |_| Ok(json!({})));
+    let (yt, dir) = youtube_with("enrich-known", services);
+    {
+        let mut state = yt.state.lock().unwrap();
+        state.history.insert(
+            "dQw4w9WgXcQ".into(),
+            crate::Saved {
+                track: Track {
+                    id: "dQw4w9WgXcQ".into(),
+                    title: "Real Title".into(),
+                    author: "Artist".into(),
+                },
+                pos: 10.0,
+                dur: 100.0,
+                updated: String::new(),
+                complete: false,
+            },
+        );
+    }
+    let out = yt
+        .cast_enrich_tracks(vec![Track::from_id("dQw4w9WgXcQ".into())])
+        .await;
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].id, "dQw4w9WgXcQ");
+    assert_eq!(out[0].title, "Real Title");
+    assert_eq!(out[0].author, "Artist");
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "сеть не должна вызываться: {:?}",
+        calls.lock().unwrap()
+    );
+    assert_eq!(
+        yt.cast_meta
+            .lock()
+            .unwrap()
+            .get("dQw4w9WgXcQ")
+            .map(|(title, author)| (title.as_str(), author.as_str())),
+        Some(("Real Title", "Artist"))
+    );
+    yt.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cast_enrich_uses_meta_cache_without_network() {
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let services = recording_services(calls.clone(), |_| Ok(json!({})));
+    let (yt, dir) = youtube_with("enrich-cache", services);
+    yt.cast_meta.lock().unwrap().insert(
+        "kJQP7kiw5Fk".into(),
+        ("Cached Title".into(), "Cached Artist".into()),
+    );
+    let out = yt
+        .cast_enrich_tracks(vec![Track::from_id("kJQP7kiw5Fk".into())])
+        .await;
+    assert_eq!(out[0].id, "kJQP7kiw5Fk");
+    assert_eq!(out[0].title, "Cached Title");
+    assert_eq!(out[0].author, "Cached Artist");
+    assert!(calls.lock().unwrap().is_empty());
+    yt.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cast_enrich_unknown_id_falls_back_to_id_without_hang() {
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let services = recording_services(calls.clone(), |method| {
+        if method == "network" {
+            Err("offline".into())
+        } else {
+            Ok(json!({}))
+        }
+    });
+    let (yt, dir) = youtube_with("enrich-offline", services);
+    let started = Instant::now();
+    let out = yt
+        .cast_enrich_tracks(vec![Track::from_id("dQw4w9WgXcQ".into())])
+        .await;
+    let elapsed = started.elapsed();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].id, "dQw4w9WgXcQ");
+    assert_eq!(out[0].title, "dQw4w9WgXcQ");
+    assert_eq!(out[0].author, "");
+    assert!(elapsed < Duration::from_millis(2500), "elapsed {elapsed:?}");
+    assert!(
+        calls.lock().unwrap().iter().any(|method| method == "network"),
+        "должен быть запрос network: {:?}",
+        calls.lock().unwrap()
+    );
+    yt.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cast_enrich_respects_oembed_budget_on_hanging_network() {
+    let services: Callback = Arc::new(|method, _| {
+        Box::pin(async move {
+            if method == "network" {
+                std::future::pending::<()>().await;
+            }
+            Ok(json!({}))
+        })
+    });
+    let (yt, dir) = youtube_with("enrich-budget", services);
+    let started = Instant::now();
+    let out = yt
+        .cast_enrich_tracks(vec![
+            Track::from_id("dQw4w9WgXcQ".into()),
+            Track::from_id("kJQP7kiw5Fk".into()),
+        ])
+        .await;
+    let elapsed = started.elapsed();
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0].id, "dQw4w9WgXcQ");
+    assert_eq!(out[0].title, "dQw4w9WgXcQ");
+    assert_eq!(out[1].id, "kJQP7kiw5Fk");
+    assert_eq!(out[1].title, "kJQP7kiw5Fk");
+    assert!(out.iter().all(|track| track.author.is_empty()));
+    assert!(
+        elapsed >= Duration::from_millis(1400) && elapsed < Duration::from_secs(15),
+        "elapsed {elapsed:?}"
+    );
+    yt.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn apply_meta_only_fills_missing_or_placeholder_fields() {
+    let mut track = Track {
+        id: "dQw4w9WgXcQ".into(),
+        title: String::new(),
+        author: String::new(),
+    };
+    apply_meta(&mut track, "  Real Title  ", "  Artist  ");
+    assert_eq!(track.title, "Real Title");
+    assert_eq!(track.author, "Artist");
+
+    let mut track = Track {
+        id: "dQw4w9WgXcQ".into(),
+        title: "Keep Title".into(),
+        author: "Keep Author".into(),
+    };
+    apply_meta(&mut track, "Other Title", "Other Author");
+    assert_eq!(track.title, "Keep Title");
+    assert_eq!(track.author, "Keep Author");
+
+    let mut track = Track {
+        id: "dQw4w9WgXcQ".into(),
+        title: "dQw4w9WgXcQ".into(),
+        author: String::new(),
+    };
+    apply_meta(&mut track, "dQw4w9WgXcQ", "Artist");
+    assert_eq!(track.title, "dQw4w9WgXcQ");
+    assert_eq!(track.author, "Artist");
+
+    let mut track = Track {
+        id: "dQw4w9WgXcQ".into(),
+        title: "Existing".into(),
+        author: "   ".into(),
+    };
+    apply_meta(&mut track, "", "Artist");
+    assert_eq!(track.title, "Existing");
+    assert_eq!(track.author, "Artist");
+}
+
+#[tokio::test]
+async fn cast_enrich_attempts_oembed_when_author_missing_for_known_title() {
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let services = recording_services(calls.clone(), |method| {
+        if method == "network" {
+            Err("offline".into())
+        } else {
+            Ok(json!({}))
+        }
+    });
+    let (yt, dir) = youtube_with("enrich-author", services);
+    let out = yt
+        .cast_enrich_tracks(vec![Track {
+            id: "dQw4w9WgXcQ".into(),
+            title: "Known Title".into(),
+            author: String::new(),
+        }])
+        .await;
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].title, "Known Title");
+    assert_eq!(out[0].author, "");
+    assert!(
+        calls.lock().unwrap().iter().any(|method| method == "network"),
+        "известный title без автора должен всё равно запрашивать oEmbed: {:?}",
+        calls.lock().unwrap()
+    );
+    yt.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cast_meta_caps_title_and_author_lengths() {
+    let long_title = "т".repeat(2000);
+    let long_author = "а".repeat(2000);
+    let mut track = Track::from_id("dQw4w9WgXcQ".into());
+    apply_meta(&mut track, &long_title, &long_author);
+    assert_eq!(track.title.chars().count(), 512);
+    assert_eq!(track.author.chars().count(), 256);
+
+    let (yt, dir) = youtube();
+    yt.remember_cast_meta("dQw4w9WgXcQ", &long_title, &long_author);
+    let cached = yt.cast_meta.lock().unwrap().clone();
+    let (title, author) = cached.get("dQw4w9WgXcQ").unwrap();
+    assert_eq!(title.chars().count(), 512);
+    assert_eq!(author.chars().count(), 256);
+    yt.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

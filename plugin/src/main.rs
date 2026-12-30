@@ -34,6 +34,10 @@ impl SdkPlugin for Plugin {
                 "music" => plugin.music(params).await,
                 "volume" => Ok(plugin.volume(&params)),
                 "panel.action" => Ok(plugin.panel_action(params["action"].as_str().unwrap_or(""))),
+                "volume.changed" | "source.preempt" | "source.changed" | "net.changed" => {
+                    plugin.handle_event(&method, &params).await;
+                    Ok(Value::Null)
+                }
                 "uninstall" => {
                     plugin.cast_stop().await;
                     Ok(Value::Null)
@@ -144,4 +148,61 @@ impl log::Log for StderrLogger {
 fn init_logger() {
     static LOGGER: StderrLogger = StderrLogger;
     let _ = log::set_logger(&LOGGER).map(|()| log::set_max_level(log::LevelFilter::Info));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn request_routes_c0_events_and_uninstall_to_null() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let calls_ref = calls.clone();
+        let callback: Callback = Arc::new(move |method, _params| {
+            calls_ref.lock().unwrap().push(method);
+            Box::pin(async { Ok(json!({})) })
+        });
+        let dir = std::env::temp_dir().join(format!(
+            "jarvis-yt-plugin-request-{}-{}",
+            std::process::id(),
+            jarvis_home_common::random::<4>()
+                .map(hex_lower)
+                .unwrap_or_else(|_| "tmp".into())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let youtube = Arc::new(jarvis_youtube::Youtube::new(Host::new(callback, dir.clone())));
+        let plugin = Plugin {
+            shared: Arc::new(Shared {
+                inner: youtube,
+                stopped: OnceCell::new(),
+            }),
+        };
+        for method in [
+            "volume.changed",
+            "source.preempt",
+            "source.changed",
+            "net.changed",
+        ] {
+            let reply = plugin.request(method, json!({})).await;
+            assert_eq!(reply.unwrap(), Value::Null, "{method}");
+        }
+        let reply = plugin.request("uninstall", Value::Null).await;
+        assert_eq!(reply.unwrap(), Value::Null);
+        // Cast disabled by default: events/uninstall do not touch system.* host methods.
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|method| !method.starts_with("system.") && method != "net.status"),
+            "unexpected system.* calls: {:?}",
+            calls.lock().unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn hex_lower(bytes: [u8; 4]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
 }

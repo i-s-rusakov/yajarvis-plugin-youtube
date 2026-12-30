@@ -152,6 +152,25 @@ pub fn handle_datagram(
         .collect()
 }
 
+/// Ответы только при живом DIAL этого поколения: иначе LOCATION указывал бы на
+/// незапущенный/чужой порт.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gated_datagram(
+    state: &CastState,
+    epoch: u64,
+    text: &str,
+    from: SocketAddr,
+    ip: Ipv4Addr,
+    port: u16,
+    uuid: &str,
+    version: &str,
+) -> Vec<(String, SocketAddr)> {
+    if !state.dial_for(epoch) {
+        return Vec::new();
+    }
+    handle_datagram(text, from, ip, port, uuid, version)
+}
+
 /// Up, non-loopback IPv4 interface addresses in deterministic order (sorted,
 /// deduplicated). Empty if `getifaddrs` fails or no interface matches.
 #[cfg(unix)]
@@ -224,7 +243,7 @@ pub(crate) fn join_multicast_all_interfaces(fd: libc::c_int, group: Ipv4Addr) ->
 }
 
 #[cfg(unix)]
-fn bind_multicast() -> std::io::Result<std::net::UdpSocket> {
+fn bind_multicast(port: u16) -> std::io::Result<std::net::UdpSocket> {
     use std::os::fd::FromRawFd;
     unsafe {
         let fd = libc::socket(
@@ -255,7 +274,7 @@ fn bind_multicast() -> std::io::Result<std::net::UdpSocket> {
         };
         let mut addr: libc::sockaddr_in = std::mem::zeroed();
         addr.sin_family = libc::AF_INET as libc::sa_family_t;
-        addr.sin_port = SSDP_PORT.to_be();
+        addr.sin_port = port.to_be();
         addr.sin_addr = group;
         if libc::bind(
             fd,
@@ -340,15 +359,15 @@ fn bind_multicast() -> std::io::Result<std::net::UdpSocket> {
 }
 
 #[cfg(not(unix))]
-fn bind_multicast() -> std::io::Result<std::net::UdpSocket> {
+fn bind_multicast(_port: u16) -> std::io::Result<std::net::UdpSocket> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "SSDP multicast requires unix socket options",
     ))
 }
 
-async fn bind_async() -> std::io::Result<tokio::net::UdpSocket> {
-    let socket = bind_multicast()?;
+async fn bind_async(port: u16) -> std::io::Result<tokio::net::UdpSocket> {
+    let socket = bind_multicast(port)?;
     socket.set_nonblocking(true)?;
     tokio::net::UdpSocket::from_std(socket)
 }
@@ -359,6 +378,7 @@ pub(crate) async fn serve(
     state: std::sync::Arc<CastState>,
     epoch: u64,
     port: u16,
+    bind_port: u16,
     dial_uuid: String,
     mut stop: watch::Receiver<bool>,
 ) {
@@ -366,13 +386,17 @@ pub(crate) async fn serve(
         if super::is_stopped(&stop) {
             break;
         }
-        match bind_async().await {
+        match bind_async(bind_port).await {
             Ok(socket) => {
                 if !state.set_ssdp_for(epoch, true) {
                     break;
                 }
                 state.clear_error_prefix_for(epoch, "SSDP:");
-                log::info!("YouTube cast: SSDP слушает {SSDP_MULTICAST_ADDR}:{SSDP_PORT}");
+                let local_port = socket
+                    .local_addr()
+                    .map(|addr| addr.port())
+                    .unwrap_or(bind_port);
+                log::info!("YouTube cast: SSDP слушает {SSDP_MULTICAST_ADDR}:{local_port}");
                 let mut buf = [0u8; 2048];
                 loop {
                     tokio::select! {
@@ -385,7 +409,9 @@ pub(crate) async fn serve(
                                 Ok((n, from)) => {
                                     if let Ok(text) = std::str::from_utf8(&buf[..n]) {
                                         if let Some(ip) = outbound_ip(from.ip()) {
-                                            let responses = handle_datagram(
+                                            let responses = gated_datagram(
+                                                &state,
+                                                epoch,
                                                 text,
                                                 from,
                                                 ip,

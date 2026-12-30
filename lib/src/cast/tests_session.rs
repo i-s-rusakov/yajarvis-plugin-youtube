@@ -2,7 +2,7 @@ use super::config::{CastConfig, CastState};
 use super::lounge::{CastMessage, CastOut};
 use super::session::{
     CastPhase, CastPlayer, CastPlayerState, CastSession, GetVolumeFn, PlayerFuture, SetVolumeFn,
-    cast_status_code,
+    TracksFuture, cast_status_code,
 };
 use crate::remote::Track;
 use serde_json::{Value, json};
@@ -28,16 +28,24 @@ enum PlayerCall {
     Seek(f64),
 }
 
+type EnrichFn = Arc<dyn Fn(Vec<Track>) -> Vec<Track> + Send + Sync>;
+
 struct FakePlayer {
     state: Mutex<CastPlayerState>,
     calls: Arc<Mutex<Vec<PlayerCall>>>,
+    enrich: Option<EnrichFn>,
 }
 
 impl FakePlayer {
     fn new(state: CastPlayerState) -> Arc<Self> {
+        Self::with_enrich(state, None)
+    }
+
+    fn with_enrich(state: CastPlayerState, enrich: Option<EnrichFn>) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(state),
             calls: Arc::new(Mutex::new(Vec::new())),
+            enrich,
         })
     }
 
@@ -124,6 +132,66 @@ impl CastPlayer for FakePlayer {
         self.push(PlayerCall::Seek(secs));
         Box::pin(async { Ok(()) })
     }
+
+    fn enrich_tracks(&self, tracks: Vec<Track>) -> TracksFuture {
+        let tracks = match &self.enrich {
+            Some(enrich) => enrich(tracks),
+            None => tracks,
+        };
+        Box::pin(async move { tracks })
+    }
+}
+
+struct DelayedPlayer {
+    calls: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl DelayedPlayer {
+    fn delayed(calls: Arc<Mutex<Vec<&'static str>>>, name: &'static str, ms: u64) -> PlayerFuture {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            calls.lock().unwrap().push(name);
+            Ok(())
+        })
+    }
+}
+
+impl CastPlayer for DelayedPlayer {
+    fn state(&self) -> CastPlayerState {
+        CastPlayerState::default()
+    }
+
+    fn play(&self, _tracks: Vec<Track>, _index: usize, _offset_secs: f64) -> PlayerFuture {
+        DelayedPlayer::delayed(self.calls.clone(), "play", 0)
+    }
+
+    fn update_queue(&self, _tracks: Vec<Track>) -> PlayerFuture {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn pause(&self) -> PlayerFuture {
+        DelayedPlayer::delayed(self.calls.clone(), "pause", 10)
+    }
+
+    fn resume(&self) -> PlayerFuture {
+        DelayedPlayer::delayed(self.calls.clone(), "resume", 120)
+    }
+
+    fn stop(&self) -> PlayerFuture {
+        DelayedPlayer::delayed(self.calls.clone(), "stop", 0)
+    }
+
+    fn next(&self) -> PlayerFuture {
+        DelayedPlayer::delayed(self.calls.clone(), "next", 0)
+    }
+
+    fn prev(&self) -> PlayerFuture {
+        DelayedPlayer::delayed(self.calls.clone(), "prev", 0)
+    }
+
+    fn seek(&self, _secs: f64) -> PlayerFuture {
+        DelayedPlayer::delayed(self.calls.clone(), "seek", 0)
+    }
 }
 
 struct Harness {
@@ -135,7 +203,11 @@ struct Harness {
 
 impl Harness {
     fn new(player_state: CastPlayerState, grace: u64) -> Self {
-        let player = FakePlayer::new(player_state);
+        Self::with_enrich(player_state, grace, None)
+    }
+
+    fn with_enrich(player_state: CastPlayerState, grace: u64, enrich: Option<EnrichFn>) -> Self {
+        let player = FakePlayer::with_enrich(player_state, enrich);
         let config = CastConfig {
             enabled: true,
             name: "Test".into(),
@@ -416,6 +488,92 @@ async fn set_playlist_uses_video_id_and_skips_small_offset() {
 }
 
 #[tokio::test]
+async fn set_playlist_clamps_nonfinite_or_huge_current_time() {
+    for bad in ["inf", "-inf", "NaN", "7201", "999999"] {
+        let harness = Harness::new(CastPlayerState::default(), 0);
+        let payload = json!({
+            "listId": "L1",
+            "videoIds": "dQw4w9WgXcQ",
+            "currentIndex": "0",
+            "videoId": "dQw4w9WgXcQ",
+            "currentTime": bad
+        });
+        harness
+            .session
+            .handle(message("setPlaylist", Some(payload)))
+            .await;
+        wait_for(|| {
+            harness
+                .player
+                .calls()
+                .iter()
+                .any(|call| matches!(call, PlayerCall::Play { .. }))
+        })
+        .await;
+        let calls = harness.player.calls();
+        let Some(PlayerCall::Play { offset, .. }) = calls
+            .iter()
+            .find(|call| matches!(call, PlayerCall::Play { .. }))
+        else {
+            panic!("нет Play");
+        };
+        assert_eq!(*offset, 0.0, "currentTime {bad} должен дать offset 0");
+    }
+    let harness = Harness::new(CastPlayerState::default(), 0);
+    let payload = json!({
+        "listId": "L1",
+        "videoIds": "dQw4w9WgXcQ",
+        "currentIndex": "0",
+        "videoId": "dQw4w9WgXcQ",
+        "currentTime": "90"
+    });
+    harness
+        .session
+        .handle(message("setPlaylist", Some(payload)))
+        .await;
+    wait_for(|| {
+        harness
+            .player
+            .calls()
+            .iter()
+            .any(|call| matches!(call, PlayerCall::Play { .. }))
+    })
+    .await;
+    let calls = harness.player.calls();
+    let Some(PlayerCall::Play { offset, .. }) = calls
+        .iter()
+        .find(|call| matches!(call, PlayerCall::Play { .. }))
+    else {
+        panic!("нет Play");
+    };
+    assert_eq!(*offset, 90.0);
+}
+
+#[tokio::test]
+async fn player_commands_execute_in_message_order() {
+    let calls: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let player: Arc<dyn CastPlayer> = Arc::new(DelayedPlayer {
+        calls: calls.clone(),
+    });
+    let config = CastConfig {
+        enabled: true,
+        name: "Order".into(),
+        port: 0,
+        grace_sec: 0,
+    };
+    let state = Arc::new(CastState::new(&config));
+    let session = CastSession::new(player, state, 0);
+    session.handle(message("play", None)).await;
+    session.handle(message("pause", None)).await;
+    wait_for(|| calls.lock().unwrap().len() == 2).await;
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec!["resume", "pause"],
+        "команды плеера должны исполняться последовательно в порядке сообщений"
+    );
+}
+
+#[tokio::test]
 async fn transport_messages_call_player() {
     let harness = Harness::new(playing_state("dQw4w9WgXcQ"), 0);
     for (name, expected) in [
@@ -515,7 +673,7 @@ async fn volume_get_set_and_fallback() {
         let sink = set_sink.clone();
         Box::pin(async move {
             sink.lock().unwrap().push(percent);
-            Ok(())
+            Ok((percent, false))
         })
     });
     harness.session.set_volume_port(get, set);
@@ -527,19 +685,13 @@ async fn volume_get_set_and_fallback() {
     let volume = find(&sent, "onVolumeChanged");
     assert_eq!(volume.get("volume"), Some("37"));
     assert_eq!(volume.get("muted"), Some("true"));
-    harness
-        .session
-        .handle(message("setVolume", Some(json!({"volume": "150"}))))
-        .await;
-    harness
-        .session
-        .handle(message("setVolume", Some(json!({"volume": -5}))))
-        .await;
-    harness
-        .session
-        .handle(message("setVolume", Some(json!({"volume": 50}))))
-        .await;
-    wait_for(|| set_values.lock().unwrap().len() == 3).await;
+    for (input, expected) in [("150", 100u8), ("-5", 0), ("50", 50)] {
+        harness
+            .session
+            .handle(message("setVolume", Some(json!({"volume": input}))))
+            .await;
+        wait_for(|| set_values.lock().unwrap().last() == Some(&expected)).await;
+    }
     assert_eq!(*set_values.lock().unwrap(), vec![100, 0, 50]);
     harness
         .session
@@ -555,6 +707,169 @@ async fn volume_get_set_and_fallback() {
     let volume = find(&sent, "onVolumeChanged");
     assert_eq!(volume.get("volume"), Some("0"));
     assert_eq!(volume.get("muted"), Some("false"));
+}
+
+async fn attach_sender(harness: &Harness) {
+    harness.session.set_ready(true);
+    let devices = r#"[{"type":"REMOTE_CONTROL"}]"#;
+    harness
+        .session
+        .handle(message("loungeStatus", Some(json!({"devices": devices}))))
+        .await;
+    harness.clear_sent();
+}
+
+#[tokio::test]
+async fn set_volume_echoes_applied_percent_to_sender() {
+    let harness = Harness::new(playing_state("dQw4w9WgXcQ"), 0);
+    attach_sender(&harness).await;
+    let set_values = Arc::new(Mutex::new(Vec::new()));
+    let set_sink = set_values.clone();
+    let get: GetVolumeFn = Arc::new(|| Box::pin(async { Ok((50, false)) }));
+    let set: SetVolumeFn = Arc::new(move |percent| {
+        let sink = set_sink.clone();
+        Box::pin(async move {
+            sink.lock().unwrap().push(percent);
+            Ok((55, false))
+        })
+    });
+    harness.session.set_volume_port(get, set);
+    harness
+        .session
+        .handle(message("setVolume", Some(json!({"volume": 55}))))
+        .await;
+    wait_for(|| {
+        harness
+            .sent()
+            .iter()
+            .any(|out| out.name == "onVolumeChanged" && out.get("volume") == Some("55"))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(*set_values.lock().unwrap(), vec![55]);
+    let sent = harness.sent();
+    let acks: Vec<_> = sent
+        .iter()
+        .filter(|out| out.name == "onVolumeChanged")
+        .collect();
+    assert_eq!(acks.len(), 1, "ожидалось ровно одно эхо: {acks:?}");
+    assert_eq!(acks[0].get("volume"), Some("55"));
+    assert_eq!(acks[0].get("muted"), Some("false"));
+}
+
+#[tokio::test]
+async fn set_volume_echoes_core_rounded_applied_value() {
+    let harness = Harness::new(playing_state("dQw4w9WgXcQ"), 0);
+    attach_sender(&harness).await;
+    let set_values = Arc::new(Mutex::new(Vec::new()));
+    let set_sink = set_values.clone();
+    let get: GetVolumeFn = Arc::new(|| Box::pin(async { Ok((50, false)) }));
+    let set: SetVolumeFn = Arc::new(move |percent| {
+        let sink = set_sink.clone();
+        Box::pin(async move {
+            sink.lock().unwrap().push(percent);
+            Ok((55, false))
+        })
+    });
+    harness.session.set_volume_port(get, set);
+    harness
+        .session
+        .handle(message("setVolume", Some(json!({"volume": 53}))))
+        .await;
+    wait_for(|| {
+        harness
+            .sent()
+            .iter()
+            .any(|out| out.name == "onVolumeChanged" && out.get("volume") == Some("55"))
+    })
+    .await;
+    assert_eq!(*set_values.lock().unwrap(), vec![53]);
+    let sent = harness.sent();
+    let acks: Vec<_> = sent
+        .iter()
+        .filter(|out| out.name == "onVolumeChanged")
+        .collect();
+    assert_eq!(acks.len(), 1);
+    assert_eq!(acks[0].get("volume"), Some("55"));
+    assert_eq!(acks[0].get("muted"), Some("false"));
+}
+
+#[tokio::test]
+async fn set_volume_does_not_echo_without_senders() {
+    let harness = Harness::new(playing_state("dQw4w9WgXcQ"), 0);
+    let set_values = Arc::new(Mutex::new(Vec::new()));
+    let set_sink = set_values.clone();
+    let get: GetVolumeFn = Arc::new(|| Box::pin(async { Ok((50, false)) }));
+    let set: SetVolumeFn = Arc::new(move |percent| {
+        let sink = set_sink.clone();
+        Box::pin(async move {
+            sink.lock().unwrap().push(percent);
+            Ok((percent, false))
+        })
+    });
+    harness.session.set_volume_port(get, set);
+    harness
+        .session
+        .handle(message("setVolume", Some(json!({"volume": 55}))))
+        .await;
+    wait_for(|| set_values.lock().unwrap().last() == Some(&55)).await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(harness.sent().is_empty());
+}
+
+#[tokio::test]
+async fn rapid_set_volume_coalesces_to_latest_and_echoes_applied() {
+    let harness = Harness::new(CastPlayerState::default(), 0);
+    attach_sender(&harness).await;
+    let set_values = Arc::new(Mutex::new(Vec::new()));
+    let set_sink = set_values.clone();
+    let set: SetVolumeFn = Arc::new(move |percent| {
+        let sink = set_sink.clone();
+        Box::pin(async move {
+            sink.lock().unwrap().push(percent);
+            Ok((percent, false))
+        })
+    });
+    let get: GetVolumeFn = Arc::new(|| Box::pin(async { Ok((0, false)) }));
+    harness.session.set_volume_port(get, set);
+    harness
+        .session
+        .handle(message("setVolume", Some(json!({"volume": 60}))))
+        .await;
+    harness
+        .session
+        .handle(message("setVolume", Some(json!({"volume": 80}))))
+        .await;
+    wait_for(|| {
+        set_values.lock().unwrap().last() == Some(&80)
+            && harness
+                .sent()
+                .iter()
+                .any(|out| out.name == "onVolumeChanged" && out.get("volume") == Some("80"))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let calls = set_values.lock().unwrap().clone();
+    assert!(
+        (1..=2).contains(&calls.len()),
+        "ожидалось ≤2 вызова: {calls:?}"
+    );
+    assert_eq!(calls.last(), Some(&80));
+    assert!(calls.iter().all(|percent| *percent == 60 || *percent == 80));
+    let sent = harness.sent();
+    let ack_values: Vec<_> = sent
+        .iter()
+        .filter(|out| out.name == "onVolumeChanged")
+        .filter_map(|out| out.get("volume"))
+        .collect();
+    assert!(!ack_values.is_empty());
+    assert!(ack_values.contains(&"80"), "эхо: {ack_values:?}");
+    assert!(
+        ack_values
+            .iter()
+            .all(|value| *value == "60" || *value == "80"),
+        "эхо: {ack_values:?}"
+    );
 }
 
 #[tokio::test]
@@ -771,4 +1086,148 @@ async fn report_loop_reports_track_changes() {
         .await
         .unwrap()
         .unwrap();
+}
+
+fn sample_enrich() -> EnrichFn {
+    Arc::new(|tracks| {
+        tracks
+            .into_iter()
+            .map(|mut track| {
+                match track.id.as_str() {
+                    "dQw4w9WgXcQ" => {
+                        track.title = "Never Gonna Give You Up".into();
+                        track.author = "Rick Astley".into();
+                    }
+                    "kJQP7kiw5Fk" => {
+                        track.title = "Despacito".into();
+                        track.author = "Luis Fonsi".into();
+                    }
+                    _ => {}
+                }
+                track
+            })
+            .collect()
+    })
+}
+
+#[tokio::test]
+async fn set_playlist_enriches_track_titles_and_authors() {
+    let harness = Harness::with_enrich(CastPlayerState::default(), 0, Some(sample_enrich()));
+    let payload = json!({
+        "listId": "RDAMVM1",
+        "videoIds": "dQw4w9WgXcQ,kJQP7kiw5Fk",
+        "currentIndex": "1",
+        "videoId": "kJQP7kiw5Fk",
+        "currentTime": "5"
+    });
+    harness
+        .session
+        .handle(message("setPlaylist", Some(payload)))
+        .await;
+    wait_for(|| {
+        harness
+            .player
+            .calls()
+            .iter()
+            .any(|call| matches!(call, PlayerCall::Play { .. }))
+    })
+    .await;
+    let calls = harness.player.calls();
+    let Some(PlayerCall::Play {
+        tracks, index, ..
+    }) = calls
+        .iter()
+        .find(|call| matches!(call, PlayerCall::Play { .. }))
+    else {
+        panic!("нет Play");
+    };
+    assert_eq!(*index, 1);
+    assert_eq!(tracks[0].id, "dQw4w9WgXcQ");
+    assert_eq!(tracks[0].title, "Never Gonna Give You Up");
+    assert_eq!(tracks[0].author, "Rick Astley");
+    assert_eq!(tracks[1].id, "kJQP7kiw5Fk");
+    assert_eq!(tracks[1].title, "Despacito");
+    assert_eq!(tracks[1].author, "Luis Fonsi");
+    let session_tracks = harness.session.tracks();
+    assert_eq!(session_tracks.len(), 2);
+    assert_eq!(session_tracks[0].title, "Never Gonna Give You Up");
+    assert_eq!(session_tracks[1].author, "Luis Fonsi");
+    let state = harness.player.state.lock().unwrap();
+    assert_eq!(state.track_id, "kJQP7kiw5Fk");
+    assert_eq!(state.title, "Despacito");
+    assert_eq!(state.author, "Luis Fonsi");
+}
+
+#[tokio::test]
+async fn update_playlist_uses_enriched_titles() {
+    let harness = Harness::with_enrich(
+        playing_state("dQw4w9WgXcQ"),
+        0,
+        Some(sample_enrich()),
+    );
+    let list = json!({
+        "listId": "RDAMVM1",
+        "videoIds": "dQw4w9WgXcQ,kJQP7kiw5Fk",
+        "currentIndex": "0",
+        "videoId": "dQw4w9WgXcQ"
+    });
+    harness
+        .session
+        .handle(message("updatePlaylist", Some(list)))
+        .await;
+    let calls = harness.player.calls();
+    let Some(PlayerCall::UpdateQueue(tracks)) = calls.last() else {
+        panic!("нет UpdateQueue: {calls:?}");
+    };
+    assert_eq!(tracks.len(), 2);
+    assert_eq!(tracks[0].id, "dQw4w9WgXcQ");
+    assert_eq!(tracks[0].title, "Never Gonna Give You Up");
+    assert_eq!(tracks[0].author, "Rick Astley");
+    assert_eq!(tracks[1].title, "Despacito");
+    assert_eq!(tracks[1].author, "Luis Fonsi");
+    let session_tracks = harness.session.tracks();
+    assert_eq!(session_tracks[0].title, "Never Gonna Give You Up");
+    assert_eq!(session_tracks[1].author, "Luis Fonsi");
+}
+
+#[tokio::test]
+async fn set_playlist_falls_back_when_enrich_returns_unchanged() {
+    let harness = Harness::new(CastPlayerState::default(), 0);
+    let payload = json!({
+        "listId": "RDAMVM1",
+        "videoIds": "dQw4w9WgXcQ,kJQP7kiw5Fk",
+        "currentIndex": "0",
+        "videoId": "dQw4w9WgXcQ"
+    });
+    harness
+        .session
+        .handle(message("setPlaylist", Some(payload)))
+        .await;
+    wait_for(|| {
+        harness
+            .player
+            .calls()
+            .iter()
+            .any(|call| matches!(call, PlayerCall::Play { .. }))
+    })
+    .await;
+    let calls = harness.player.calls();
+    let Some(PlayerCall::Play { tracks, index, .. }) = calls
+        .iter()
+        .find(|call| matches!(call, PlayerCall::Play { .. }))
+    else {
+        panic!("нет Play");
+    };
+    assert_eq!(*index, 0);
+    assert_eq!(
+        tracks.iter().map(|track| track.id.as_str()).collect::<Vec<_>>(),
+        vec!["dQw4w9WgXcQ", "kJQP7kiw5Fk"]
+    );
+    assert!(tracks.iter().all(|track| track.title.is_empty() && track.author.is_empty()));
+    let session_tracks = harness.session.tracks();
+    assert_eq!(
+        session_tracks.iter().map(|track| track.id.as_str()).collect::<Vec<_>>(),
+        vec!["dQw4w9WgXcQ", "kJQP7kiw5Fk"]
+    );
+    assert!(session_tracks.iter().all(|track| track.title.is_empty()));
 }

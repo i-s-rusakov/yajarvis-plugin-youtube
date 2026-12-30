@@ -376,6 +376,12 @@ impl CastState {
         true
     }
 
+    /// Слушает ли DIAL в этом поколении (SSDP отвечает только при живом DIAL).
+    pub(crate) fn dial_for(&self, epoch: u64) -> bool {
+        let listen = self.listen.lock().unwrap();
+        listen.epoch == epoch && listen.dial
+    }
+
     /// Установить ошибку компонента (DIAL/SSDP): не затирает ошибку другого компонента.
     pub(crate) fn set_component_error_for(
         &self,

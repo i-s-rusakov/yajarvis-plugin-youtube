@@ -124,6 +124,30 @@ fn handle_datagram_builds_one_unicast_response_per_target() {
 }
 
 #[test]
+fn ssdp_gated_by_dial_listening_state() {
+    let config = super::CastConfig {
+        enabled: true,
+        name: "Gate".into(),
+        port: 8008,
+        grace_sec: 20,
+    };
+    let state = super::CastState::new(&config);
+    let epoch = state.begin_epoch();
+    let from: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+    let ip = Ipv4Addr::new(10, 0, 0, 5);
+    let request = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nST: ssdp:all\r\n\r\n";
+    assert!(super::ssdp::gated_datagram(&state, epoch, request, from, ip, 8008, "u", "v").is_empty());
+    assert!(state.set_dial_for(epoch, true));
+    assert_eq!(
+        super::ssdp::gated_datagram(&state, epoch, request, from, ip, 8008, "u", "v").len(),
+        2
+    );
+    assert!(super::ssdp::gated_datagram(&state, epoch + 1, request, from, ip, 8008, "u", "v").is_empty());
+    assert!(state.set_dial_for(epoch, false));
+    assert!(super::ssdp::gated_datagram(&state, epoch, request, from, ip, 8008, "u", "v").is_empty());
+}
+
+#[test]
 fn outbound_ip_loopback_and_ipv6() {
     assert_eq!(
         outbound_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),

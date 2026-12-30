@@ -19,9 +19,10 @@ pub const LOUNGE_APP: &str = "ytcr";
 pub const DEFAULT_REFRESH_MS: i64 = 12 * 60 * 60 * 1000;
 pub const MAX_REFRESH_MS: i64 = 24 * 60 * 60 * 1000;
 
-const REQ_TIMEOUT: Duration = Duration::from_secs(20);
-// Long-poll держит соединение открытым; 20 с здесь не подходят.
-const POLL_TIMEOUT: Duration = Duration::from_secs(120);
+// Таймаут обычных (не long-poll) запросов: generate_screen_id, token, pairing,
+// bind init и send. Long-poll `/bc/bind` идёт без таймаута запроса — соединение
+// держится открытым и отменяется через stop/cancel (см. `poll`).
+pub(crate) const REQ_TIMEOUT: Duration = Duration::from_secs(20);
 const SCREEN_LIMIT: usize = 4096;
 const TOKEN_LIMIT: usize = 64 * 1024;
 const PAIRING_LIMIT: usize = 64 * 1024;
@@ -345,7 +346,7 @@ impl LoungeClient {
         ];
         for (index, msg) in msgs.iter().enumerate() {
             let prefix = format!("req{index}_");
-            // Формат из эталонного cast.go: req{i}__sc (два подчёркивания).
+            // Формат из ytm-alice (cast.go): req{i}__sc (два подчёркивания).
             form.push((format!("{prefix}_sc"), msg.name.clone()));
             for (key, value) in &msg.payload {
                 form.push((format!("{prefix}{key}"), value.clone()));
@@ -505,8 +506,17 @@ impl LoungeClient {
             if Instant::now() >= deadline {
                 return Err("lounge token refresh".into());
             }
+            let poll_started = Instant::now();
             self.poll(&state, &on_message, &mut stop, &mut cancel)
                 .await?;
+            // Пустой 200/мгновенный EOF/короткий ответ не должны крутить цикл в tight loop.
+            if poll_started.elapsed() < Duration::from_millis(500) {
+                tokio::select! {
+                    _ = super::wait_stop(&mut stop) => return Ok(()),
+                    _ = super::wait_stop(&mut cancel) => return Err("lounge reconnect".into()),
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                }
+            }
         }
     }
 
@@ -522,13 +532,16 @@ impl LoungeClient {
             bind_query(&mut st, BindKind::Rpc)
         };
         let url = format!("{}/bc/bind?{}", self.base, query);
-        let mut response = self
-            .http
-            .get(url)
-            .timeout(POLL_TIMEOUT)
-            .send()
-            .await
-            .map_err(|_| "bind rpc: network error".to_string())?;
+        // Без per-request и client-level total timeout: long-poll живёт, пока
+        // сервер держит поток; отмена — через select! на stop/cancel, включая
+        // ожидание заголовков ответа (drop future закрывает запрос).
+        let mut response = tokio::select! {
+            _ = super::wait_stop(stop) => return Ok(()),
+            _ = super::wait_stop(cancel) => return Err("lounge reconnect".into()),
+            result = self.http.get(url).send() => {
+                result.map_err(|_| "bind rpc: network error".to_string())?
+            }
+        };
         let status = response.status().as_u16();
         if status != 200 {
             return Err(format!("bind rpc: HTTP {status}"));
@@ -655,7 +668,7 @@ fn nonce_hex() -> String {
     }
 }
 
-/// Построить query для `/bc/bind`. Для init/send увеличивает `rid` как в cast.go.
+/// Построить query для `/bc/bind`. Для init/send увеличивает `rid` как в ytm-alice (cast.go).
 pub fn bind_query(state: &mut LoungeSessionState, kind: BindKind) -> String {
     let mut pairs: Vec<(String, String)> = Vec::with_capacity(24);
     let mut push = |key: &str, value: String| pairs.push((key.to_string(), value));
@@ -732,33 +745,37 @@ pub fn parse_cast_messages(data: &str) -> Vec<CastMessage> {
             continue;
         }
         match parse_message_at(text, index) {
-            Some((message, next)) => {
+            Ok((message, next)) => {
                 out.push(message);
                 index = next;
             }
-            None => index += 1,
+            Err(next) => index = next.max(index + 1),
         }
     }
     out
 }
 
-fn parse_message_at(text: &str, start: usize) -> Option<(CastMessage, usize)> {
+/// Разбор сообщения, начиная с `[`. При ошибке возвращает позицию, с которой
+/// продолжать поиск: начала следующего кандидата или конец неудачного payload,
+/// чтобы не сканировать один и тот же хвост многократно (без O(n²)).
+fn parse_message_at(text: &str, start: usize) -> Result<(CastMessage, usize), usize> {
     let bytes = text.as_bytes();
+    let bad = start + 1;
     let mut i = start + 1;
     let digits_start = i;
     while i < bytes.len() && bytes[i].is_ascii_digit() {
         i += 1;
     }
     if i == digits_start || i - digits_start > 18 {
-        return None;
+        return Err(bad);
     }
-    let aid: i64 = text[digits_start..i].parse().ok()?;
+    let aid: i64 = text[digits_start..i].parse().map_err(|_| bad)?;
     if bytes.get(i) != Some(&b',') || bytes.get(i + 1) != Some(&b'[') {
-        return None;
+        return Err(bad);
     }
     i += 2;
     if bytes.get(i) != Some(&b'"') {
-        return None;
+        return Err(bad);
     }
     let name_start = i;
     i += 1;
@@ -785,11 +802,11 @@ fn parse_message_at(text: &str, start: usize) -> Option<(CastMessage, usize)> {
         }
     }
     if !closed {
-        return None;
+        return Err(text.len());
     }
-    let name: String = serde_json::from_str(&text[name_start..i]).ok()?;
+    let name: String = serde_json::from_str(&text[name_start..i]).map_err(|_| bad)?;
     if name.is_empty() {
-        return None;
+        return Err(bad);
     }
     let payload: CastPayload;
     if bytes.get(i) == Some(&b']') {
@@ -827,7 +844,7 @@ fn parse_message_at(text: &str, start: usize) -> Option<(CastMessage, usize)> {
                 }
                 b'}' => {
                     if depth == 0 {
-                        return None;
+                        return Err((j + 1).min(text.len()));
                     }
                     depth -= 1;
                 }
@@ -835,18 +852,18 @@ fn parse_message_at(text: &str, start: usize) -> Option<(CastMessage, usize)> {
             }
             j += 1;
         }
-        let end = end?;
+        let end = end.ok_or(text.len())?;
         let raw = &text[payload_start..end];
         payload = parse_payload(raw);
         i = end + 1;
     } else {
-        return None;
+        return Err(bad);
     }
     if bytes.get(i) != Some(&b']') {
-        return None;
+        return Err(i.max(bad));
     }
     i += 1;
-    Some((CastMessage { aid, name, payload }, i))
+    Ok((CastMessage { aid, name, payload }, i))
 }
 
 fn parse_payload(raw: &str) -> Option<Value> {
@@ -903,7 +920,7 @@ fn number_text(number: &serde_json::Number) -> String {
     number.to_string()
 }
 
-/// Аналог pstr из cast.go: строка/число/bool из объекта payload.
+/// Аналог pstr из ytm-alice (cast.go): строка/число/bool из объекта payload.
 pub(crate) fn payload_str(payload: Option<&Value>, key: &str) -> String {
     match payload.and_then(|value| value.get(key)) {
         Some(Value::String(text)) => text.clone(),

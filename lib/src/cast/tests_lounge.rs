@@ -9,7 +9,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU16, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -85,6 +85,10 @@ struct FakeState {
     send_status: Arc<AtomicU16>,
     init_events: Arc<Mutex<String>>,
     poll_events: Arc<Mutex<Vec<String>>>,
+    poll_empty: Arc<AtomicBool>,
+    poll_hold_ms: Arc<AtomicU64>,
+    poll_keep_open: Arc<AtomicBool>,
+    poll_stall_headers: Arc<AtomicBool>,
 }
 
 struct FakeLounge {
@@ -107,6 +111,10 @@ impl FakeLounge {
                 r#"[[1,["c","SID1","",2]],[2,["S","GS1"]]]"#.to_string(),
             )),
             poll_events: Arc::new(Mutex::new(Vec::new())),
+            poll_empty: Arc::new(AtomicBool::new(false)),
+            poll_hold_ms: Arc::new(AtomicU64::new(0)),
+            poll_keep_open: Arc::new(AtomicBool::new(false)),
+            poll_stall_headers: Arc::new(AtomicBool::new(false)),
         };
         let (stop_tx, stop_rx) = watch::channel(false);
         let task_state = state.clone();
@@ -266,20 +274,46 @@ async fn handle_conn(mut stream: TcpStream, state: FakeState, mut stop: watch::R
         }
         let _ = stream.shutdown().await;
     } else if path.ends_with("/bc/bind") && req.method == "GET" {
+        if state.poll_stall_headers.load(Ordering::Acquire) {
+            let _ = super::wait_stop(&mut stop).await;
+            return;
+        }
+        if state.poll_empty.load(Ordering::Acquire) {
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = stream.shutdown().await;
+            return;
+        }
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(head.as_bytes()).await;
+        let hold_ms = state.poll_hold_ms.load(Ordering::Acquire);
+        if hold_ms > 0 {
+            tokio::select! {
+                _ = super::wait_stop(&mut stop) => return,
+                _ = tokio::time::sleep(Duration::from_millis(hold_ms)) => {}
+            }
+        }
         let events: Vec<String> = {
             let mut guard = state.poll_events.lock().unwrap();
             std::mem::take(&mut *guard)
         };
-        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
-        let _ = stream.write_all(head.as_bytes()).await;
         if !events.is_empty() {
             let mut payload = String::new();
             for line in events {
                 payload.push_str(&line);
                 payload.push('\n');
             }
-            let chunk = format!("{:x}\r\n{}\r\n0\r\n\r\n", payload.len(), payload);
-            let _ = stream.write_all(chunk.as_bytes()).await;
+            if state.poll_keep_open.load(Ordering::Acquire) {
+                // Отдать сообщение, но не закрывать поток (как long-poll).
+                let chunk = format!("{:x}\r\n{}\r\n", payload.len(), payload);
+                let _ = stream.write_all(chunk.as_bytes()).await;
+                let _ = super::wait_stop(&mut stop).await;
+                let _ = stream.write_all(b"0\r\n\r\n").await;
+            } else {
+                let chunk = format!("{:x}\r\n{}\r\n0\r\n\r\n", payload.len(), payload);
+                let _ = stream.write_all(chunk.as_bytes()).await;
+            }
         } else {
             let _ = super::wait_stop(&mut stop).await;
             let _ = stream.write_all(b"0\r\n\r\n").await;
@@ -292,17 +326,23 @@ async fn handle_conn(mut stream: TcpStream, state: FakeState, mut stop: watch::R
 }
 
 struct EnvGuard {
+    _lock: super::test_env::Lock,
     key: &'static str,
     previous: Option<String>,
 }
 
 impl EnvGuard {
     fn set(key: &'static str, value: &str) -> Self {
+        let lock = super::test_env::lock();
         let previous = std::env::var(key).ok();
         unsafe {
             std::env::set_var(key, value);
         }
-        Self { key, previous }
+        Self {
+            _lock: lock,
+            key,
+            previous,
+        }
     }
 }
 
@@ -345,6 +385,23 @@ async fn wait_for<F: Fn() -> bool>(check: F) {
 fn free_port() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.local_addr().unwrap().port()
+}
+
+type HostCalls = Arc<Mutex<Vec<(String, serde_json::Value)>>>;
+
+fn recording_host<F>(handler: F) -> (jarvis_home_common::Callback, HostCalls)
+where
+    F: Fn(&str, &serde_json::Value) -> Result<serde_json::Value, String> + Send + Sync + 'static,
+{
+    let calls: HostCalls = Arc::new(Mutex::new(Vec::new()));
+    let calls_ref = calls.clone();
+    let handler = Arc::new(handler);
+    let callback: jarvis_home_common::Callback = Arc::new(move |method, params| {
+        calls_ref.lock().unwrap().push((method.clone(), params.clone()));
+        let reply = handler(&method, &params);
+        Box::pin(async move { reply })
+    });
+    (callback, calls)
 }
 
 fn msg(name: &str, payload: Option<serde_json::Value>) -> CastMessage {
@@ -417,6 +474,21 @@ fn parse_cast_messages_matches_go_fixture_and_edge_cases() {
     assert_eq!(messages[0].name, "ok");
     assert!(parse_cast_messages("").is_empty());
     assert!(parse_cast_messages("[[]]").is_empty());
+}
+
+#[test]
+fn parse_cast_messages_handles_large_malformed_input_without_quadratic_scan() {
+    // Повторяющиеся незакрытые payload: наивный сдвиг на 1 даёт O(n²).
+    let input = "[1,[\"a\",".repeat(64 * 1024);
+    let started = std::time::Instant::now();
+    let messages = parse_cast_messages(&input);
+    assert!(messages.is_empty());
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "разбор {} байт занял {:?}",
+        input.len(),
+        started.elapsed()
+    );
 }
 
 #[test]
@@ -931,6 +1003,345 @@ async fn manager_dial_pairing_without_lounge_returns_503() {
     assert_eq!(dial_status(port, "pairingCode=5555&theme=m").await, 503);
     manager.stop_and_wait().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn manager_lounge_respects_network_route_error_without_direct_wan() {
+    let fake = FakeLounge::start().await;
+    let _env = EnvGuard::set(LOUNGE_BASE_ENV, &fake.base());
+    let (host, calls) = recording_host(|method, _params| match method {
+        "network" => Ok(serde_json::json!({"error": "vpn down"})),
+        "net.status" => Ok(serde_json::json!({"ipv4": "192.0.2.10"})),
+        _ => Ok(serde_json::json!({})),
+    });
+    let dir = temp_dir("route-error");
+    let port = free_port();
+    let manager = CastManager::new_with_services(dir.clone(), host);
+    manager.configure(CastConfig {
+        enabled: true,
+        name: "Route Error".into(),
+        port,
+        grace_sec: 0,
+    });
+    wait_for(|| manager.status()["dial"] == true).await;
+    wait_for(|| manager.status()["session"] == "reconnecting").await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(method, _)| method == "network"),
+        "должен быть запрос маршрута network"
+    );
+    assert!(
+        fake.requests().is_empty(),
+        "при ошибке network прямой запрос к Lounge недопустим: {:?}",
+        fake.requests()
+    );
+    assert_eq!(dial_status(port, "pairingCode=1234&theme=m").await, 503);
+    assert!(fake.requests().is_empty());
+    manager.stop_and_wait().await;
+    fake.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn manager_lounge_allows_direct_when_network_route_empty() {
+    let fake = FakeLounge::start().await;
+    let _env = EnvGuard::set(LOUNGE_BASE_ENV, &fake.base());
+    let (host, _calls) = recording_host(|method, _params| match method {
+        "network" => Ok(serde_json::json!({})),
+        "net.status" => Ok(serde_json::json!({"ipv4": "192.0.2.10"})),
+        _ => Ok(serde_json::json!({})),
+    });
+    let dir = temp_dir("route-empty");
+    let port = free_port();
+    let manager = CastManager::new_with_services(dir.clone(), host);
+    manager.configure(CastConfig {
+        enabled: true,
+        name: "Route Empty".into(),
+        port,
+        grace_sec: 0,
+    });
+    wait_for(|| {
+        fake.requests()
+            .iter()
+            .any(|req| req.path.ends_with("/pairing/generate_screen_id"))
+    })
+    .await;
+    manager.stop_and_wait().await;
+    fake.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn run_lounge_session_sleeps_on_immediate_empty_poll() {
+    let fake = FakeLounge::start().await;
+    fake.state.poll_empty.store(true, Ordering::SeqCst);
+    let dir = temp_dir("lounge-empty-poll");
+    let store = Arc::new(Mutex::new(super::config::CastStore::default()));
+    store.lock().unwrap().name = "Empty Poll".into();
+    let state = Arc::new(Mutex::new(LoungeSessionState::default()));
+    let client = LoungeClient::with_base(test_client(), fake.base());
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let ready = Arc::new(AtomicBool::new(false));
+    let ready_flag = ready.clone();
+    let on_message: OnMessage = Arc::new(|_message| Box::pin(async {}));
+    let runner_client = client.clone();
+    let runner_store = store.clone();
+    let runner_state = state.clone();
+    let runner_dir = dir.clone();
+    let task = tokio::spawn(async move {
+        runner_client
+            .run_lounge_session(
+                runner_state,
+                runner_store,
+                runner_dir,
+                on_message,
+                || ready_flag.store(true, Ordering::SeqCst),
+                stop_rx,
+                cancel_rx,
+            )
+            .await
+    });
+    wait_for(|| ready.load(Ordering::SeqCst)).await;
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    let polls = fake
+        .requests()
+        .iter()
+        .filter(|req| req.method == "GET" && req.path.ends_with("/bc/bind"))
+        .count();
+    assert!(
+        (1..=4).contains(&polls),
+        "пустой 200 не должен крутить tight loop, поллов: {polls}"
+    );
+    let _ = stop_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .expect("stop должен прерывать паузу между поллами")
+        .unwrap()
+        .unwrap();
+    fake.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lounge_client_builder_matches_home_common_route_rules() {
+    let empty = super::build_lounge_client(&serde_json::json!({}));
+    assert!(empty.is_ok(), "пустой route должен собирать клиент");
+    let valid = super::build_lounge_client(&serde_json::json!({
+        "socks": "127.0.0.1:1080",
+        "user": "u",
+        "pass": "p"
+    }));
+    assert!(valid.is_ok(), "валидный loopback SOCKS route должен собираться");
+    let valid_v6 = super::build_lounge_client(&serde_json::json!({
+        "socks": "[::1]:1080",
+        "user": "u",
+        "pass": "p"
+    }));
+    assert!(valid_v6.is_ok());
+
+    assert_eq!(
+        super::build_lounge_client(&serde_json::json!({"error": "vpn down"}))
+            .err()
+            .as_deref(),
+        Some("vpn down")
+    );
+    assert_eq!(
+        super::build_lounge_client(&serde_json::json!("not-object"))
+            .err()
+            .as_deref(),
+        Some("Нет маршрута подключения")
+    );
+    for bad in [
+        serde_json::json!({"socks": "not-a-socket", "user": "u", "pass": "p"}),
+        serde_json::json!({"socks": "192.0.2.1:1080", "user": "u", "pass": "p"}),
+        serde_json::json!({"socks": "127.0.0.1:0", "user": "u", "pass": "p"}),
+        serde_json::json!({"socks": "127.0.0.1:1080", "user": "", "pass": "p"}),
+        serde_json::json!({"socks": "127.0.0.1:1080", "user": "u", "pass": ""}),
+        serde_json::json!({"socks": "127.0.0.1:1080", "user": "u".repeat(256), "pass": "p"}),
+        serde_json::json!({"socks": "127.0.0.1:1080", "user": "u", "pass": "p".repeat(256)}),
+    ] {
+        assert_eq!(
+            super::build_lounge_client(&bad).err().as_deref(),
+            Some("Неверный SOCKS VPN"),
+            "должен отклонить {bad:?}"
+        );
+    }
+    for incomplete in [
+        serde_json::json!({"user": "u"}),
+        serde_json::json!({"pass": "p"}),
+        serde_json::json!({"socks": null}),
+        serde_json::json!({"socks": 123, "user": "u", "pass": "p"}),
+    ] {
+        assert_eq!(
+            super::build_lounge_client(&incomplete).err().as_deref(),
+            Some("Неполный маршрут VPN"),
+            "должен отклонить неполный route {incomplete:?}"
+        );
+    }
+}
+
+#[test]
+fn normal_requests_keep_20s_request_timeout() {
+    // Таймаут обычных запросов (generate_screen_id/token/pairing/bind init/send)
+    // задаётся per-request `.timeout(REQ_TIMEOUT)` в get_limited/post_form.
+    assert_eq!(super::lounge::REQ_TIMEOUT, Duration::from_secs(20));
+}
+
+#[tokio::test]
+async fn lounge_long_poll_stays_open_and_delivers_message_without_reconnect() {
+    let fake = FakeLounge::start().await;
+    fake.state.poll_hold_ms.store(2500, Ordering::SeqCst);
+    fake.state.poll_keep_open.store(true, Ordering::SeqCst);
+    fake.state
+        .poll_events
+        .lock()
+        .unwrap()
+        .push(r#"[[4,["getNowPlaying"]]]"#.into());
+    let dir = temp_dir("lounge-long-poll");
+    let store = Arc::new(Mutex::new(super::config::CastStore::default()));
+    store.lock().unwrap().name = "Long Poll".into();
+    let state = Arc::new(Mutex::new(LoungeSessionState::default()));
+    let got = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ready = Arc::new(AtomicBool::new(false));
+    let client = LoungeClient::with_base(
+        super::build_lounge_client(&serde_json::json!({})).unwrap(),
+        fake.base(),
+    );
+    let got_cb = got.clone();
+    let on_message: OnMessage = Arc::new(move |message: CastMessage| {
+        let got = got_cb.clone();
+        Box::pin(async move {
+            got.lock().unwrap().push(message.name.clone());
+        })
+    });
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let ready_flag = ready.clone();
+    let runner_client = client.clone();
+    let runner_store = store.clone();
+    let runner_state = state.clone();
+    let runner_dir = dir.clone();
+    let started = tokio::time::Instant::now();
+    let task = tokio::spawn(async move {
+        runner_client
+            .run_lounge_session(
+                runner_state,
+                runner_store,
+                runner_dir,
+                on_message,
+                || ready_flag.store(true, Ordering::SeqCst),
+                stop_rx,
+                cancel_rx,
+            )
+            .await
+    });
+    wait_for(|| ready.load(Ordering::SeqCst)).await;
+    wait_for(|| got.lock().unwrap().iter().any(|name| name == "getNowPlaying")).await;
+    assert!(
+        started.elapsed() >= Duration::from_millis(2000),
+        "long-poll должен оставаться открытым до push, прошло {:?}",
+        started.elapsed()
+    );
+    // После доставки сообщения поток всё ещё открыт: сессия не переподключалась.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!task.is_finished(), "сессия не должна завершаться/переподключаться");
+    let requests = fake.requests();
+    let init_count = requests
+        .iter()
+        .filter(|r| {
+            r.method == "POST"
+                && r.path.ends_with("/bc/bind")
+                && r.query.iter().any(|(k, _)| k == "CVER")
+        })
+        .count();
+    assert_eq!(init_count, 1, "bind init должен быть один (без переподключения)");
+    let poll_count = requests
+        .iter()
+        .filter(|r| r.method == "GET" && r.path.ends_with("/bc/bind"))
+        .count();
+    assert_eq!(poll_count, 1, "открытый long-poll не должен переоткрываться");
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.path.ends_with("/pairing/generate_screen_id"))
+            .count(),
+        1,
+        "screen id не должен перегенерироваться"
+    );
+    let _ = stop_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .expect("stop должен прерывать открытый long-poll")
+        .unwrap()
+        .unwrap();
+    fake.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn lounge_long_poll_header_wait_is_cancelled_by_stop_and_cancel() {
+    for cancel in [true, false] {
+        let fake = FakeLounge::start().await;
+        fake.state.poll_stall_headers.store(true, Ordering::SeqCst);
+        let dir = temp_dir("lounge-stall-headers");
+        let store = Arc::new(Mutex::new(super::config::CastStore::default()));
+        store.lock().unwrap().name = "Stall Headers".into();
+        let state = Arc::new(Mutex::new(LoungeSessionState::default()));
+        let ready = Arc::new(AtomicBool::new(false));
+        let client = LoungeClient::with_base(
+            super::build_lounge_client(&serde_json::json!({})).unwrap(),
+            fake.base(),
+        );
+        let on_message: OnMessage = Arc::new(|_message| Box::pin(async {}));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let ready_flag = ready.clone();
+        let runner_client = client.clone();
+        let runner_store = store.clone();
+        let runner_state = state.clone();
+        let runner_dir = dir.clone();
+        let task = tokio::spawn(async move {
+            runner_client
+                .run_lounge_session(
+                    runner_state,
+                    runner_store,
+                    runner_dir,
+                    on_message,
+                    || ready_flag.store(true, Ordering::SeqCst),
+                    stop_rx,
+                    cancel_rx,
+                )
+                .await
+        });
+        wait_for(|| ready.load(Ordering::SeqCst)).await;
+        wait_for(|| {
+            fake.requests()
+                .iter()
+                .any(|req| req.method == "GET" && req.path.ends_with("/bc/bind"))
+        })
+        .await;
+        if cancel {
+            let _ = cancel_tx.send(true);
+        } else {
+            let _ = stop_tx.send(true);
+        }
+        let result = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("stop/cancel должен прерывать ожидание заголовков long-poll")
+            .unwrap();
+        if cancel {
+            assert_eq!(result.unwrap_err(), "lounge reconnect");
+        } else {
+            result.unwrap();
+        }
+        fake.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[test]

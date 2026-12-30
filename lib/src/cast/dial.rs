@@ -12,7 +12,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::watch,
+    sync::{Semaphore, watch},
     task::JoinSet,
 };
 
@@ -20,6 +20,8 @@ pub const CAST_PREFIX: &str = "/ytcr";
 pub const MAX_HEAD_BYTES: usize = 8 * 1024;
 pub const MAX_BODY_BYTES: usize = 8 * 1024;
 pub const IO_TIMEOUT: Duration = Duration::from_secs(5);
+pub const MAX_CONNECTIONS: usize = 16;
+pub const MAX_HOST_LEN: usize = 120;
 
 pub type PairingFn = Arc<
     dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync,
@@ -59,13 +61,28 @@ impl DialServer {
 
     pub async fn serve(self, ctx: DialContext, mut stop: watch::Receiver<bool>) {
         let mut connections = JoinSet::new();
+        let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         loop {
             tokio::select! {
                 _ = super::wait_stop(&mut stop) => break,
                 accepted = self.listener.accept() => {
                     match accepted {
                         Ok((stream, _peer)) => {
-                            connections.spawn(handle_connection(stream, ctx.clone()));
+                            // Ограничиваем число одновременных соединений: pairing
+                            // может ждать до 20 с, иначе JoinSet растёт без предела.
+                            match limit.clone().try_acquire_owned() {
+                                Ok(permit) => {
+                                    let ctx = ctx.clone();
+                                    connections.spawn(async move {
+                                        let _permit = permit;
+                                        handle_connection(stream, ctx).await;
+                                    });
+                                }
+                                Err(_) => {
+                                    log::debug!("YouTube cast: DIAL too many connections");
+                                    drop(stream);
+                                }
+                            }
                         }
                         Err(error) => {
                             log::debug!("YouTube cast: DIAL accept: {error}");
@@ -300,8 +317,9 @@ fn reason_phrase(status: u16) -> &'static str {
 }
 
 async fn handle_connection(mut stream: TcpStream, ctx: DialContext) {
+    let local_addr = stream.local_addr().ok();
     let response = match tokio::time::timeout(IO_TIMEOUT, read_request(&mut stream)).await {
-        Ok(Ok(request)) => route(&request, &ctx).await,
+        Ok(Ok(request)) => route(&request, &ctx, local_addr).await,
         Ok(Err(ReadError::BadRequest)) => HttpResponse::text(400, "Bad Request"),
         Ok(Err(ReadError::BodyTooLarge)) => HttpResponse::text(413, "Payload Too Large"),
         Ok(Err(ReadError::Io)) => return,
@@ -315,13 +333,13 @@ async fn handle_connection(mut stream: TcpStream, ctx: DialContext) {
     .await;
 }
 
-async fn route(req: &HttpRequest, ctx: &DialContext) -> HttpResponse {
+async fn route(req: &HttpRequest, ctx: &DialContext, local_addr: Option<SocketAddr>) -> HttpResponse {
     let path = req.path.as_str();
     if path == "/ytcr/ssdp/device-desc.xml" {
         if req.method != "GET" {
             return HttpResponse::empty(405);
         }
-        return device_desc(req, ctx);
+        return device_desc(req, ctx, local_addr);
     }
     if path == "/ytcr/apps" {
         return HttpResponse::empty(204);
@@ -342,14 +360,39 @@ async fn route(req: &HttpRequest, ctx: &DialContext) -> HttpResponse {
     }
     match (req.method.as_str(), sub) {
         ("GET", None) => youtube_state(ctx),
-        ("POST", None) => youtube_launch(req, ctx).await,
+        ("POST", None) => youtube_launch(req, ctx, local_addr).await,
         ("POST", Some("dial_data")) => HttpResponse::empty(200),
         _ => HttpResponse::empty(404),
     }
 }
 
-fn device_desc(req: &HttpRequest, ctx: &DialContext) -> HttpResponse {
-    let host = req.header("host").unwrap_or_default().trim();
+fn valid_host(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_HOST_LEN {
+        return None;
+    }
+    if !trimmed
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b':' | b'[' | b']' | b'-'))
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+/// Host из запроса только после валидации; иначе адрес локального сокета.
+fn request_host(req: &HttpRequest, local_addr: Option<SocketAddr>, fallback_port: u16) -> String {
+    if let Some(host) = req.header("host").and_then(valid_host) {
+        return host.to_string();
+    }
+    match local_addr {
+        Some(addr) if !addr.ip().is_unspecified() => format!("{}:{}", addr.ip(), addr.port()),
+        _ => format!("127.0.0.1:{fallback_port}"),
+    }
+}
+
+fn device_desc(req: &HttpRequest, ctx: &DialContext, local_addr: Option<SocketAddr>) -> HttpResponse {
+    let host = request_host(req, local_addr, ctx.state.port());
     let base = format!("http://{host}{CAST_PREFIX}");
     let name = ctx.state.name();
     let uuid = ctx.store.lock().unwrap().dial_uuid.clone();
@@ -398,7 +441,11 @@ fn youtube_state(ctx: &DialContext) -> HttpResponse {
     HttpResponse::xml(200, body)
 }
 
-async fn youtube_launch(req: &HttpRequest, ctx: &DialContext) -> HttpResponse {
+async fn youtube_launch(
+    req: &HttpRequest,
+    ctx: &DialContext,
+    local_addr: Option<SocketAddr>,
+) -> HttpResponse {
     let form = parse_form(&req.body);
     let code = form
         .iter()
@@ -422,7 +469,7 @@ async fn youtube_launch(req: &HttpRequest, ctx: &DialContext) -> HttpResponse {
     };
     match callback(code.to_string()).await {
         Ok(()) => {
-            let host = req.header("host").unwrap_or_default().trim();
+            let host = request_host(req, local_addr, ctx.state.port());
             let location = format!("http://{host}{CAST_PREFIX}/apps/YouTube/run");
             HttpResponse::empty(201).with_header("Location", location)
         }

@@ -5,7 +5,7 @@ mod player_script;
 mod remote;
 mod uncensored;
 pub mod sponsorblock;
-pub use cast::{CastConfig, CastManager, CastPhase, CastPlayer, CastPlayerState, CastSession, CastState, CastStore, GetVolumeFn, PairingFn, SetVolumeFn};
+pub use cast::{CAST_SOURCE_CAPABILITIES, CAST_SOURCE_ID, CAST_SOURCE_KIND, CAST_VOLUME_ORIGIN, CastConfig, CastManager, CastPhase, CastPlayer, CastPlayerState, CastSession, CastState, CastStore, GetVolumeFn, PairingFn, SetVolumeFn};
 use cast::{CastPhase as PlayerPhase, CastPlayerState as PlayerState};
 
 use account::{Account, COOKIES};
@@ -19,7 +19,7 @@ use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -33,6 +33,12 @@ use tokio::{
 
 const HISTORY: &str = "youtube-progress.json";
 const LIBRARY_CACHE_TTL: Duration = Duration::from_secs(300);
+const CAST_META_CAP: usize = 512;
+const CAST_TITLE_MAX: usize = 512;
+const CAST_AUTHOR_MAX: usize = 256;
+const CAST_EMBED_CONCURRENCY: usize = 6;
+const CAST_EMBED_MAX: usize = 60;
+const CAST_EMBED_BUDGET: Duration = Duration::from_millis(1500);
 // Leave time for account refresh and the response within the 30-second music RPC.
 const LIBRARY_FETCH_TIMEOUT: Duration = Duration::from_secs(24);
 
@@ -331,6 +337,7 @@ pub struct Youtube {
     uncensored: uncensored::Uncensored,
     sponsorblock: Arc<sponsorblock::SponsorBlock>,
     state: Mutex<State>,
+    cast_meta: Mutex<HashMap<String, (String, String)>>,
     ready: OnceCell<()>,
     request: AsyncMutex<()>,
     shorts_refill: AsyncMutex<()>,
@@ -358,6 +365,7 @@ impl Youtube {
             )),
             host,
             state: Mutex::default(),
+            cast_meta: Mutex::default(),
             ready: OnceCell::default(),
             request: AsyncMutex::default(),
             shorts_refill: AsyncMutex::default(),
@@ -488,8 +496,35 @@ impl Youtube {
         }
     }
 
+    /// Остановить cast-серверы (DIAL/SSDP/Lounge) и снять источник `system.source`.
+    /// Плеер/воспроизведение не трогает — для плеера есть `cast_stop_playback`.
     pub async fn cast_stop(&self) {
         self.cast.stop_and_wait().await;
+        self.cast.release_source_best_effort().await;
+    }
+
+    /// События ядра (`volume.changed`, `source.preempt`, `source.changed`,
+    /// `net.changed`). Неизвестные методы игнорируются.
+    pub async fn handle_event(&self, method: &str, params: &Value) -> Value {
+        match method {
+            "volume.changed" => self.cast.handle_volume_changed(params),
+            "source.preempt" => self.cast.handle_preempt(params).await,
+            "source.changed" => {
+                let source = &params["source"];
+                if source["id"].as_str() == Some(CAST_SOURCE_ID) {
+                    let reason = params["reason"].as_str().unwrap_or("");
+                    let preempted = source["preempted"].as_str().unwrap_or("");
+                    log::debug!(
+                        "YouTube cast: source.changed reason={} preempted={}",
+                        cast::sanitize_text(reason, 32),
+                        cast::sanitize_text(preempted, 32)
+                    );
+                }
+            }
+            "net.changed" => self.cast.handle_net_changed(params),
+            _ => {}
+        }
+        Value::Null
     }
 
     pub fn cast(&self) -> Arc<CastManager> {
@@ -615,11 +650,102 @@ impl Youtube {
             .map(|_| ())
     }
 
+    fn remember_cast_meta(&self, id: &str, title: &str, author: &str) {
+        let title: String = title.trim().chars().take(CAST_TITLE_MAX).collect();
+        let author: String = author.trim().chars().take(CAST_AUTHOR_MAX).collect();
+        if title.is_empty() || title == id {
+            return;
+        }
+        let mut cache = self.cast_meta.lock().unwrap();
+        if cache.len() >= CAST_META_CAP && !cache.contains_key(id) {
+            cache.clear();
+        }
+        cache.insert(id.to_string(), (title, author));
+    }
+
+    /// Обогащает очередь cast метаданными: кэш → локальные данные → ограниченный oEmbed.
+    pub(crate) async fn cast_enrich_tracks(
+        self: &Arc<Self>,
+        mut tracks: Vec<Track>,
+    ) -> Vec<Track> {
+        let mut pending_remote: Vec<(usize, String)> = Vec::new();
+        for (index, track) in tracks.iter_mut().enumerate() {
+            let id = track.id.clone();
+            if !needs_title(track) && !track.author.trim().is_empty() {
+                continue;
+            }
+            if let Some((title, author)) = self.cast_meta.lock().unwrap().get(&id).cloned() {
+                apply_meta(track, &title, &author);
+            }
+            if needs_title(track) || track.author.trim().is_empty() {
+                if let Some(known) = self.lookup_known_track(&id).await {
+                    apply_meta(track, &known.title, &known.author);
+                    self.remember_cast_meta(&id, &known.title, &known.author);
+                }
+            }
+            if needs_title(track) || track.author.trim().is_empty() {
+                pending_remote.push((index, id));
+            }
+        }
+        pending_remote.truncate(CAST_EMBED_MAX);
+        if !pending_remote.is_empty() {
+            let mut results: Vec<(usize, Result<Track, String>)> = Vec::new();
+            let remote = self.remote.clone();
+            let work = async {
+                let mut set = tokio::task::JoinSet::new();
+                let mut pending = pending_remote.into_iter();
+                loop {
+                    while set.len() < CAST_EMBED_CONCURRENCY {
+                        let Some((index, id)) = pending.next() else {
+                            break;
+                        };
+                        let remote = remote.clone();
+                        set.spawn(async move {
+                            let result = remote.oembed(&id).await;
+                            (index, result)
+                        });
+                    }
+                    match set.join_next().await {
+                        Some(Ok(item)) => results.push(item),
+                        Some(Err(_)) => {}
+                        None => break,
+                    }
+                }
+            };
+            let _ = tokio::time::timeout(CAST_EMBED_BUDGET, work).await;
+            for (index, result) in results {
+                if let Ok(meta) = result
+                    && let Some(track) = tracks.get_mut(index)
+                {
+                    let title = meta.title.trim().to_string();
+                    let author = meta.author.trim().to_string();
+                    apply_meta(track, &title, &author);
+                    self.remember_cast_meta(&track.id, &title, &author);
+                }
+            }
+        }
+        let mut filled = 0usize;
+        for track in &mut tracks {
+            if track.title.trim().is_empty() {
+                track.title = track.id.clone();
+            }
+            if !needs_title(track) {
+                filled += 1;
+            }
+        }
+        log::debug!(
+            "YouTube cast: enriched {filled}/{} queue tracks",
+            tracks.len()
+        );
+        tracks
+    }
+
     pub async fn stop(&self) {
         self.closed.store(true, Ordering::Release);
         self.wake.notify_one();
         self.account.close();
         self.cast.stop_and_wait().await;
+        self.cast.release_source_best_effort().await;
         self.halt(false).await;
         self.emit_state().await;
         self.host.close();
@@ -2775,6 +2901,19 @@ impl Youtube {
 fn needs_title(track: &Track) -> bool {
     let t = track.title.trim();
     t.is_empty() || t == track.id
+}
+
+/// Заполняет только пустые/placeholder-поля трека (title пустой или равен id, author пуст)
+/// и ограничивает длину title/author для кэша и `music.state`.
+pub(crate) fn apply_meta(track: &mut Track, title: &str, author: &str) {
+    let title: String = title.trim().chars().take(CAST_TITLE_MAX).collect();
+    if needs_title(track) && !title.is_empty() && title != track.id {
+        track.title = title;
+    }
+    let author: String = author.trim().chars().take(CAST_AUTHOR_MAX).collect();
+    if track.author.trim().is_empty() && !author.is_empty() {
+        track.author = author;
+    }
 }
 
 fn shuffle_tracks(tracks: &mut [Track]) {

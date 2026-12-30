@@ -1,5 +1,5 @@
 use super::dial::{
-    DialContext, DialServer, MAX_BODY_BYTES, MAX_HEAD_BYTES, PairingFn,
+    DialContext, DialServer, MAX_BODY_BYTES, MAX_CONNECTIONS, MAX_HEAD_BYTES, PairingFn,
 };
 use super::{CastConfig, CastState, CastStore};
 use std::{
@@ -182,6 +182,44 @@ async fn device_desc_apps_headers_and_xml_escaping() {
         assert_eq!(resp.status, 204, "метод {method}");
     }
 
+    stop_server(stop, task).await;
+}
+
+#[tokio::test]
+async fn device_desc_ignores_malicious_host_header() {
+    let ctx = context("Host Test");
+    let (addr, stop, task) = start(ctx.clone()).await;
+    let fallback = format!("127.0.0.1:{}", addr.port());
+    let too_long = "a".repeat(121);
+    for bad in ["evil host", "evil<script>", too_long.as_str(), "host\tbad"] {
+        let resp = send_raw(
+            addr,
+            &request("GET", "/ytcr/ssdp/device-desc.xml", &bad, ""),
+        )
+        .await;
+        assert_eq!(resp.status, 200, "host {bad:?}");
+        assert_eq!(
+            resp.header("Application-URL"),
+            Some(format!("http://{fallback}/ytcr/apps").as_str()),
+            "host {bad:?}"
+        );
+        assert!(
+            resp.body.contains(&format!("<URLBase>http://{fallback}/ytcr</URLBase>")),
+            "host {bad:?}: {}",
+            resp.body
+        );
+        assert!(!resp.body.contains("evil") && !resp.body.contains("bad"));
+    }
+    // Валидный IPv6/hostname Host сохраняется.
+    let resp = send_raw(
+        addr,
+        &request("GET", "/ytcr/ssdp/device-desc.xml", "[::1]:8008", ""),
+    )
+    .await;
+    assert_eq!(
+        resp.header("Application-URL"),
+        Some("http://[::1]:8008/ytcr/apps")
+    );
     stop_server(stop, task).await;
 }
 
@@ -380,6 +418,25 @@ async fn dial_limits_and_malformed_requests() {
     .await;
     assert_eq!(resp.status, 200);
 
+    stop_server(stop, task).await;
+}
+
+#[tokio::test]
+async fn dial_rejects_connections_over_limit() {
+    let (addr, stop, task) = start(context("Limit")).await;
+    let mut held = Vec::new();
+    for _ in 0..MAX_CONNECTIONS {
+        held.push(TcpStream::connect(addr).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut extra = TcpStream::connect(addr).await.unwrap();
+    let mut buf = [0u8; 16];
+    let n = tokio::time::timeout(Duration::from_secs(2), extra.read(&mut buf))
+        .await
+        .expect("extra connection should be closed")
+        .unwrap_or(0);
+    assert_eq!(n, 0, "17-е соединение должно быть отклонено");
+    drop(held);
     stop_server(stop, task).await;
 }
 
