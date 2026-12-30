@@ -1,96 +1,123 @@
 //! Официальный плагин YaJarvis «YouTube»: процесс, который говорит с ядром по JSON-RPC через stdio.
-use jarvis_plugin_sdk::process::rpc::{PROTOCOL, Peer, Result};
-use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use jarvis_home_common::{Callback, Host};
+use jarvis_plugin_sdk::process::{HostLink, Init, serve_rpc};
+use jarvis_plugin_sdk::{Map, Plugin as SdkPlugin, Response, Value};
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::OnceCell;
 
-type Callback = Arc<
-    dyn Fn(String, Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result> + Send>>
-        + Send
-        + Sync,
->;
+struct Shared {
+    inner: Arc<jarvis_youtube::Youtube>,
+    stopped: OnceCell<()>,
+}
 
-struct Plugin(Arc<jarvis_youtube::Youtube>);
-
-impl Plugin {
-    fn start(id: &str, peer: Peer, params: &Value) -> std::result::Result<Self, String> {
-        if id != "youtube" {
-            return Err(format!("Этот исполняемый файл не содержит плагин {id}"));
-        }
-        let services: Callback = Arc::new(move |method, params| {
-            let peer = peer.clone();
-            Box::pin(async move {
-                let timeout = if method == "voice.brain" { 45 } else { 20 };
-                peer.call(&method, params, Duration::from_secs(timeout)).await
-            })
-        });
-        let home = || -> std::result::Result<jarvis_home_common::Host, String> {
-            let data = std::env::current_dir().map_err(|error| error.to_string())?;
-            Ok(jarvis_home_common::Host::new(services.clone(), data))
-        };
-        let _ = &services;
-        let entry = Arc::new(jarvis_youtube::Youtube::new(home()?));
-        if let Some(settings) = params["settings"].as_object() {
-            entry.configure(settings);
-        } else if let Ok(data) = std::env::current_dir()
-            && let Ok(Value::Object(map)) = jarvis_home_common::load(&data.join("sponsorblock.json"))
-        {
-            entry.configure(&map);
-        }
-        entry.watch();
-        Ok(Self(entry))
-    }
-
-    async fn request(&self, peer: Peer, method: &str, params: Value) -> Result {
-        let _ = &peer;
-        let plugin = &self.0;
-        #[allow(unreachable_patterns)]
-        match method {
-            "music" => plugin.music(params).await,
-            "volume" => Ok(plugin.volume(&params)),
-            "configure" => {
-                if let Some(settings) = params.as_object() {
-                    plugin.configure(settings);
-                }
-                Ok(Value::Null)
-            }
-            _ => Err(format!("Плагин не поддерживает метод {method}")),
-        }
-    }
-
+impl Shared {
     async fn stop(&self) {
-        self.0.stop().await;
+        let _ = self
+            .stopped
+            .get_or_init(|| async { self.inner.stop().await })
+            .await;
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() {
+struct Plugin {
+    shared: Arc<Shared>,
+}
+
+impl SdkPlugin for Plugin {
+    fn request(&self, method: &str, params: Value) -> Response<'_> {
+        let shared = self.shared.clone();
+        let method = method.to_owned();
+        Box::pin(async move {
+            let plugin = &shared.inner;
+            match method.as_str() {
+                "music" => plugin.music(params).await,
+                "volume" => Ok(plugin.volume(&params)),
+                _ => Err(format!("Плагин не поддерживает метод {method}")),
+            }
+        })
+    }
+
+    fn configure(&self, settings: Map<String, Value>) {
+        self.shared.inner.configure(&settings);
+    }
+
+    fn stop(&self) {
+        let shared = self.shared.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                shared.stop().await;
+            });
+        }
+    }
+}
+
+fn start(
+    init: Init,
+    link: HostLink,
+    slot: Arc<OnceCell<Arc<Shared>>>,
+) -> std::result::Result<Box<dyn SdkPlugin>, String> {
+    let callback: Callback = Arc::new(move |method, params| {
+        let link = link.clone();
+        Box::pin(async move {
+            let timeout = if method == "voice.brain" { 45 } else { 20 };
+            link.call(&method, params, Duration::from_secs(timeout))
+                .await
+        })
+    });
+    let data = std::env::current_dir().map_err(|error| error.to_string())?;
+    let entry = Arc::new(jarvis_youtube::Youtube::new(Host::new(
+        callback,
+        data.clone(),
+    )));
+    if !init.settings.is_empty() {
+        entry.configure(&init.settings);
+    } else if let Ok(Value::Object(map)) = jarvis_home_common::load(&data.join("sponsorblock.json"))
+    {
+        entry.configure(&map);
+    }
+    entry.watch();
+    let shared = Arc::new(Shared {
+        inner: entry,
+        stopped: OnceCell::new(),
+    });
+    let _ = slot.set(shared.clone());
+    Ok(Box::new(Plugin { shared }))
+}
+
+async fn run() -> std::io::Result<()> {
+    let slot: Arc<OnceCell<Arc<Shared>>> = Arc::default();
+    let slot_start = slot.clone();
+    let result = serve_rpc(move |init, link| start(init, link, slot_start.clone())).await;
+    if let Some(shared) = slot.get() {
+        shared.stop().await;
+    }
+    result
+}
+
+fn main() {
     init_logger();
-    let plugin = Arc::new(OnceCell::<Plugin>::new());
-    let endpoint = Peer::open(
-        tokio::io::stdin(),
-        tokio::io::stdout(),
-        Box::new(move |peer, method, params| {
-            let plugin = plugin.clone();
-            Box::pin(async move {
-                if method == "init" {
-                    if params["api"] != PROTOCOL {
-                        return Err("Несовместимый API ядра".into());
-                    }
-                    let id = params["id"].as_str().ok_or("Нет идентификатора плагина")?;
-                    plugin.get_or_try_init(|| async { Plugin::start(id, peer, &params) }).await?;
-                    return Ok(json!({"api":PROTOCOL}));
-                }
-                let plugin = plugin.get().ok_or("Плагин ещё не запущен")?;
-                if method == "shutdown" {
-                    plugin.stop().await;
-                    return Ok(Value::Null);
-                }
-                plugin.request(peer, &method, params).await
-            })
-        }),
-    );
-    endpoint.closed().await;
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("YouTube: runtime: {error}");
+            std::process::exit(1);
+        }
+    };
+    // `run()` awaits bounded shutdown cleanup (`shared.stop()`: cast servers,
+    // source release, player halt) before returning. `process::exit` then skips
+    // only the Tokio stdin blocking-reader teardown (otherwise the runtime drop
+    // waits forever on the still-open stdio pipe and the core has to SIGKILL).
+    match runtime.block_on(run()) {
+        Ok(()) => std::process::exit(0),
+        Err(error) => {
+            eprintln!("YouTube: фатальная ошибка RPC: {error}");
+            std::process::exit(1);
+        }
+    }
 }
 
 struct StderrLogger;
@@ -98,7 +125,8 @@ struct StderrLogger;
 impl log::Log for StderrLogger {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
         metadata.level() <= log::Level::Warn
-            || (metadata.level() == log::Level::Info && metadata.target().starts_with("jarvis_youtube"))
+            || (metadata.level() == log::Level::Info
+                && metadata.target().starts_with("jarvis_youtube"))
     }
     fn log(&self, record: &log::Record) {
         if self.enabled(record.metadata()) {

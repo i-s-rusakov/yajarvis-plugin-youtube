@@ -381,15 +381,18 @@ impl Youtube {
                         if path.exists() {
                             continue;
                         }
-                        let raw =
-                            (self.host.services)("legacy".into(), json!({"name":name})).await?;
-                        if let Some(encoded) = raw.as_str() {
-                            save(
-                                &path,
-                                &STANDARD
-                                    .decode(encoded)
-                                    .map_err(|_| "Повреждены данные YouTube")?,
-                            )?;
+                        match (self.host.services)("legacy".into(), json!({"name":name})).await {
+                            Ok(raw) => {
+                                if let Some(encoded) = raw.as_str() {
+                                    save(
+                                        &path,
+                                        &STANDARD
+                                            .decode(encoded)
+                                            .map_err(|_| "Повреждены данные YouTube")?,
+                                    )?;
+                                }
+                            }
+                            Err(error) => log::debug!("YouTube: нет legacy-данных ({error})"),
                         }
                     }
                     save(&marker, b"rust\n")?;
@@ -3422,6 +3425,50 @@ mod tests {
             should_retry_playback(true, false, true, 3, "TVHTML5", "403 Forbidden"),
             (false, false)
         );
+    }
+
+    #[tokio::test]
+    async fn process_runtime_without_legacy_and_config_keeps_music_anonymous_paths() {
+        let data = std::env::temp_dir().join(format!(
+            "jarvis-yt-process-runtime-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let host = Host::new(
+            Arc::new(|method, _| {
+                Box::pin(async move {
+                    match method.as_str() {
+                        "legacy" => Err("Метод «legacy» недоступен плагину".into()),
+                        "config.get" => Err("Метод «config.get» недоступен плагину".into()),
+                        "config.set" => Err("Метод «config.set» недоступен плагину".into()),
+                        "network" => Err("Нет сети".into()),
+                        "music.state" | "music.play" => Ok(Value::Null),
+                        _ => Err(format!("Метод «{method}» недоступен плагину")),
+                    }
+                })
+            }),
+            data.clone(),
+        );
+        let yt = Arc::new(Youtube::new(host));
+        yt.init().await.unwrap();
+        assert!(data.join(".migrated").is_file());
+        assert_eq!(yt.command("state", &Value::Null).await.unwrap(), Value::Null);
+        let snapshot = yt.music(json!({"op": "snapshot"})).await.unwrap();
+        assert_eq!(snapshot["value"]["source"], "youtube");
+        assert_eq!(snapshot["state"]["playing"], false);
+        let account = yt.music(json!({"op": "account"})).await.unwrap();
+        assert_eq!(account["value"]["set"], false);
+        assert_eq!(account["value"]["account"]["signed_in"], false);
+        assert!(yt.account.headers(false).await.unwrap().is_empty());
+        assert!(!yt.account.is_signed_in().await);
+        let search = yt
+            .music(json!({"op": "search", "args": {"query": "dQw4w9WgXcQ"}}))
+            .await
+            .unwrap();
+        assert_eq!(search["value"]["items"][0]["ID"], "dQw4w9WgXcQ");
+        yt.stop().await;
+        let _ = std::fs::remove_dir_all(&data);
     }
 }
 

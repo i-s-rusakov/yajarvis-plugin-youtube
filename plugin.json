@@ -5,14 +5,20 @@
   "description": "Поиск и воспроизведение YouTube, очередь, история, лайки, плейлисты, вход в аккаунт и пропуск рекламы через SponsorBlock.",
   "kind": "rust",
   "main": "plugin",
-  "api": 1,
+  "api": 2,
   "category": "media",
   "icon": "music",
   "provides": [
     "youtube"
   ],
+  "permissions": [
+    "music.pcm",
+    "network",
+    "system.volume",
+    "system.source"
+  ],
   "author": "YaJarvis",
-  "min_core": "0.10.0",
+  "min_core": "0.11.9",
   "homepage": "https://github.com/newfpv/yajarvis-plugin-youtube",
   "settings": [
     {
