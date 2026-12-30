@@ -1,9 +1,11 @@
 mod account;
+mod cast;
 mod media;
 mod player_script;
 mod remote;
 mod uncensored;
 pub mod sponsorblock;
+pub use cast::{CastConfig, CastManager, CastState, CastStore, PairingFn};
 
 use account::{Account, COOKIES};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -324,6 +326,7 @@ pub struct Youtube {
     host: Arc<Host>,
     account: Arc<Account>,
     remote: Arc<Remote>,
+    cast: Arc<CastManager>,
     uncensored: uncensored::Uncensored,
     sponsorblock: Arc<sponsorblock::SponsorBlock>,
     state: Mutex<State>,
@@ -341,9 +344,11 @@ pub struct Youtube {
 
 impl Youtube {
     pub fn new(host: Host) -> Self {
+        let cast = CastManager::new(host.data.clone());
         let host = Arc::new(host);
         Self {
             remote: Arc::new(Remote::new(host.clone())),
+            cast,
             uncensored: uncensored::Uncensored::new(&host.data),
             account: Arc::new(Account::new(host.clone())),
             sponsorblock: Arc::new(sponsorblock::SponsorBlock::new(
@@ -369,6 +374,7 @@ impl Youtube {
         self.sponsorblock.configure(settings);
         self.music_first.store(settings.get("music_first").and_then(Value::as_bool).unwrap_or(false), Ordering::Release);
         self.uncensored_enabled.store(settings.get("uncensored_enabled").and_then(Value::as_bool).unwrap_or(false), Ordering::Release);
+        self.cast.configure(CastConfig::from_settings(settings));
     }
 
     async fn init(&self) -> Result<(), String> {
@@ -468,10 +474,30 @@ impl Youtube {
         true.into()
     }
 
+    pub fn cast_status(&self) -> Value {
+        self.cast.status()
+    }
+
+    pub fn panel_action(&self, action: &str) -> Value {
+        match action {
+            "status" => json!({"message": self.cast.panel_message()}),
+            _ => json!({"message": "Неизвестное действие"}),
+        }
+    }
+
+    pub async fn cast_stop(&self) {
+        self.cast.stop_and_wait().await;
+    }
+
+    pub fn cast(&self) -> Arc<CastManager> {
+        self.cast.clone()
+    }
+
     pub async fn stop(&self) {
         self.closed.store(true, Ordering::Release);
         self.wake.notify_one();
         self.account.close();
+        self.cast.stop_and_wait().await;
         self.halt(false).await;
         self.emit_state().await;
         self.host.close();

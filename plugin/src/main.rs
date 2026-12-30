@@ -33,6 +33,11 @@ impl SdkPlugin for Plugin {
             match method.as_str() {
                 "music" => plugin.music(params).await,
                 "volume" => Ok(plugin.volume(&params)),
+                "panel.action" => Ok(plugin.panel_action(params["action"].as_str().unwrap_or(""))),
+                "uninstall" => {
+                    plugin.cast_stop().await;
+                    Ok(Value::Null)
+                }
                 _ => Err(format!("Плагин не поддерживает метод {method}")),
             }
         })
